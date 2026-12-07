@@ -539,13 +539,11 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
     let artworkView = NSImageView()
     let titleLabel = NSTextField(wrappingLabelWithString: "")
     let subtitleLabel = NSTextField(wrappingLabelWithString: "")
-    let header = NSStackView()
     let refreshButton = NSButton(title: "", target: nil, action: nil)
     let historyButton = NSButton(title: "", target: nil, action: nil)
     let copyButton = NSButton()
     let shareButton = NSButton()
     let gearButton = NSButton()
-    var scrollHeight: NSLayoutConstraint!
 
     var onRefresh: (() -> Void)?
     var onLanguageChanged: (() -> Void)?
@@ -557,6 +555,7 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
 
     static let width: CGFloat = 400
     static let artSize: CGFloat = 56
+    static let textInsetX: CGFloat = 16
 
     private func iconButton(_ b: NSButton, _ symbol: String, _ tip: String, _ action: Selector) {
         b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
@@ -566,50 +565,35 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
         b.action = action
     }
 
+    let bar = NSStackView()
+    let sep = NSBox()
+
     override func loadView() {
-        // Header: artwork + title/subtitle
+        // Manual frame layout (top-down) — every height is computed, nothing is guessed.
         artworkView.wantsLayer = true
         artworkView.layer?.cornerRadius = 6
         artworkView.layer?.masksToBounds = true
         artworkView.imageScaling = .scaleProportionallyUpOrDown
-        artworkView.translatesAutoresizingMaskIntoConstraints = false
-        artworkView.widthAnchor.constraint(equalToConstant: Self.artSize).isActive = true
-        artworkView.heightAnchor.constraint(equalToConstant: Self.artSize).isActive = true
         titleLabel.font = .boldSystemFont(ofSize: 14)
         titleLabel.maximumNumberOfLines = 2
         subtitleLabel.font = .systemFont(ofSize: 12)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.maximumNumberOfLines = 2
-        let labels = NSStackView(views: [titleLabel, subtitleLabel])
-        labels.orientation = .vertical
-        labels.alignment = .leading
-        labels.spacing = 2
-        header.setViews([artworkView, labels], in: .leading)
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 10
-        header.edgeInsets = NSEdgeInsets(top: 20, left: 16, bottom: 4, right: 16)
 
-        // Body text
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = false
         textView.delegate = self
-        textView.textContainerInset = NSSize(width: 14, height: 10)
-        textView.isVerticallyResizable = true
-        textView.textContainer?.widthTracksTextView = true
-        textView.frame = NSRect(x: 0, y: 0, width: Self.width, height: 100)
-        textView.autoresizingMask = [.width]
+        textView.textContainerInset = NSSize(width: Self.textInsetX, height: 0)
+        textView.isVerticallyResizable = false
+        textView.textContainer?.widthTracksTextView = false
         textView.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
         scroll.documentView = textView
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay   // scroller never steals text width
         scroll.drawsBackground = false
-        scrollHeight = scroll.heightAnchor.constraint(equalToConstant: 100)
-        scrollHeight.isActive = true
 
-        // Bottom bar
         refreshButton.target = self; refreshButton.action = #selector(refreshTapped)
         historyButton.target = self; historyButton.action = #selector(historyTapped)
         iconButton(copyButton, "doc.on.doc", "Copy", #selector(copyTapped))
@@ -620,28 +604,57 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
         }
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let bar = NSStackView(views: [refreshButton, historyButton, spacer, copyButton, shareButton, gearButton])
+        bar.setViews([refreshButton, historyButton, spacer, copyButton, shareButton, gearButton], in: .leading)
         bar.orientation = .horizontal
         bar.spacing = 6
-        bar.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 10, right: 12)
-
-        let sep = NSBox()
+        bar.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
         sep.boxType = .separator
 
-        let root = NSStackView(views: [header, scroll, sep, bar])
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 0
-        root.frame = NSRect(x: 0, y: 0, width: Self.width, height: 200)
-        for v in [header, scroll, bar] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            v.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        }
-        sep.translatesAutoresizingMaskIntoConstraints = false
-        sep.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24).isActive = true
-        root.setCustomSpacing(0, after: scroll)
+        let root = FlippedView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 200))
+        for v in [artworkView, titleLabel, subtitleLabel, scroll, sep, bar] as [NSView] { root.addSubview(v) }
         view = root
-        view.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
+    }
+
+    /// Lay everything out for the current content; returns the total height.
+    private func layout() -> CGFloat {
+        let W = Self.width, pad: CGFloat = 16
+        var y: CGFloat = 18   // top padding
+
+        // Header
+        let hasHeader = !artworkView.isHidden
+        if hasHeader {
+            let art = Self.artSize
+            artworkView.frame = NSRect(x: pad, y: y, width: art, height: art)
+            let lx = pad + art + 12, lw = W - lx - pad
+            let th = ceil(titleLabel.sizeThatFits(NSSize(width: lw, height: .greatestFiniteMagnitude)).height)
+            let sh = ceil(subtitleLabel.sizeThatFits(NSSize(width: lw, height: .greatestFiniteMagnitude)).height)
+            let block = th + 2 + sh
+            let ly = y + max(0, (art - block) / 2)
+            titleLabel.frame = NSRect(x: lx, y: ly, width: lw, height: th)
+            subtitleLabel.frame = NSRect(x: lx, y: ly + th + 2, width: lw, height: sh)
+            y += max(art, block) + 14
+        }
+
+        // Body text: exact height of the laid-out text
+        var textH: CGFloat = 20
+        if let lm = textView.layoutManager, let tc = textView.textContainer {
+            tc.containerSize = NSSize(width: W - 2 * Self.textInsetX, height: .greatestFiniteMagnitude)
+            lm.ensureLayout(for: tc)
+            textH = ceil(lm.usedRect(for: tc).height)
+        }
+        let screenH = (view.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
+        let maxH = max(200, screenH - 200)   // scroll only if it can't fit on screen
+        let scrollH = min(textH, maxH)
+        textView.frame = NSRect(x: 0, y: 0, width: W, height: textH)
+        scroll.frame = NSRect(x: 0, y: y, width: W, height: scrollH)
+        y += scrollH + 14
+
+        // Separator + bottom bar
+        sep.frame = NSRect(x: 12, y: y, width: W - 24, height: 1)
+        y += 1 + 8
+        bar.frame = NSRect(x: 0, y: y, width: W, height: 24)
+        y += 24 + 10   // bottom padding
+        return y
     }
 
     // MARK: Actions
@@ -741,13 +754,13 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
 
         // Header
         if let t = state.track {
-            header.isHidden = false
+            for v in [artworkView, titleLabel, subtitleLabel] as [NSView] { v.isHidden = false }
             titleLabel.stringValue = t.name
             subtitleLabel.stringValue = t.album.isEmpty ? t.artist : "\(t.artist) · \(t.album)"
             artworkView.image = artwork ?? NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)
             artworkView.contentTintColor = .tertiaryLabelColor
         } else {
-            header.isHidden = true
+            for v in [artworkView, titleLabel, subtitleLabel] as [NSView] { v.isHidden = true }
         }
 
         // Body
@@ -794,23 +807,18 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
                 }
             }
         }
+        // No trailing empty line at the bottom.
+        while s.string.hasSuffix("\n") { s.deleteCharacters(in: NSRange(location: s.length - 1, length: 1)) }
         textView.textStorage?.setAttributedString(s)
 
-        // Size to content, capped.
-        if let lm = textView.layoutManager, let tc = textView.textContainer {
-            tc.containerSize = NSSize(width: Self.width - 28, height: .greatestFiniteMagnitude)
-            lm.ensureLayout(for: tc)
-            let h = lm.usedRect(for: tc).height + textView.textContainerInset.height * 2
-            // Grow to fit the text; only scroll when it wouldn't fit on screen.
-            let screenH = (view.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
-            let maxH = max(200, screenH - 160)
-            scrollHeight.constant = min(max(ceil(h) + 4, 40), maxH)
-        }
-        view.layoutSubtreeIfNeeded()
-        preferredContentSize = NSSize(width: Self.width, height: view.fittingSize.height)
+        let h = layout()
+        view.setFrameSize(NSSize(width: Self.width, height: h))
+        preferredContentSize = NSSize(width: Self.width, height: h)
         textView.scroll(.zero)
     }
 }
+
+final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
 // MARK: - Non-activating panel (shows without stealing focus from the frontmost app)
 
