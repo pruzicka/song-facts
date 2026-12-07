@@ -16,7 +16,7 @@ When a track has been playing for a few seconds, SongFacts asks an AI with web s
 - **Doesn't steal focus.** The panel is a non-activating window, like Spotlight. It can pop up on its own while you keep typing, and it closes when you click anywhere else.
 - **Sized to the text.** The panel is as tall as the text. It only scrolls if the text wouldn't fit on screen.
 - **Album artwork** comes from Music, with the iTunes Search API as a fallback.
-- **Clickable recommendations** open the album or track directly in Apple Music.
+- **Clickable recommendations** open the album or track directly in Apple Music. The first link always goes to the artist's page.
 - **Copy and Share.** Send the text, with a link to the song, via Messages, Mail, AirDrop and more.
 - **Prefetching.** While you play an album or playlist with shuffle off, the next track is researched ahead of time, so its text is ready as soon as it starts.
 - **Cache and history.** A song you've played before shows up instantly. Every new song is also added to `~/Music/song-facts.md`.

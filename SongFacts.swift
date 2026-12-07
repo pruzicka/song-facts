@@ -511,7 +511,7 @@ final class AIRunner {
 // MARK: - Apple Music catalog (iTunes Search API, no key needed)
 
 enum AppleCatalog {
-    struct SongInfo { let url: URL?; let artworkURL: URL? }
+    struct SongInfo { let url: URL?; let artworkURL: URL?; let artistURL: URL? }
     static var songCache: [String: SongInfo] = [:]
     static let country = (Locale.current.region?.identifier ?? "US").lowercased()
 
@@ -557,7 +557,8 @@ enum AppleCatalog {
             let art = (r?["artworkUrl100"] as? String)
                 .map { $0.replacingOccurrences(of: "100x100bb", with: "600x600bb") }
                 .flatMap(URL.init(string:))
-            let info = SongInfo(url: url, artworkURL: art)
+            let artistURL = (r?["artistViewUrl"] as? String).flatMap(URL.init(string:))
+            let info = SongInfo(url: url, artworkURL: art, artistURL: artistURL)
             songCache[t.key] = info
             done(info)
         }
@@ -592,6 +593,25 @@ enum AppleCatalog {
     }
 
     /// Album first, then song; falls back to a Music search page.
+    /// Opens the artist's page in Music: from the song lookup, else an artist search, else Music's search.
+    static func openArtist(_ t: Track) {
+        lookupSong(t) { info in
+            if let u = info.artistURL { NSWorkspace.shared.open(musicApp(u)); return }
+            // "Eminem Featuring Nate Dogg" / "A & B" → primary artist
+            let primary = t.artist.components(separatedBy: CharacterSet(charactersIn: ",&"))[0]
+                .components(separatedBy: " Featuring ")[0].components(separatedBy: " feat")[0]
+                .trimmingCharacters(in: .whitespaces)
+            searchAll(primary, entity: "musicArtist", limit: 5) { rs in
+                let hit = rs.first { ($0["artistName"] as? String)?.localizedCaseInsensitiveCompare(primary) == .orderedSame } ?? rs.first
+                if let s = hit?["artistLinkUrl"] as? String, let u = URL(string: s) {
+                    NSWorkspace.shared.open(musicApp(u))
+                } else {
+                    NSWorkspace.shared.open(searchURL(primary))
+                }
+            }
+        }
+    }
+
     /// Opens a recommendation ("Artist – Album or Track") in Music. A result is only accepted
     /// when its artist matches — "Eminem – Houdini" must not open Dua Lipa's "Houdini".
     static func open(_ title: String) {
@@ -1028,9 +1048,9 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
     }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-        guard let url = link as? URL, url.scheme == "songfacts",
-              case .loaded(_, let f) = state, let recs = f.recommendations,
-              let i = Int(url.lastPathComponent), recs.indices.contains(i) else { return false }
+        guard let url = link as? URL, url.scheme == "songfacts", case .loaded(let t, let f) = state else { return false }
+        if url.host == "artist" { AppleCatalog.openArtist(t); return true }
+        guard let recs = f.recommendations, let i = Int(url.lastPathComponent), recs.indices.contains(i) else { return false }
         AppleCatalog.open(recs[i].title)
         return true
     }
@@ -1121,8 +1141,17 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
                 guard !text.isEmpty else { continue }
                 s.append(NSAttributedString(string: text + "\n", attributes: body))
             }
-            if let recs = f.recommendations, !recs.isEmpty {
+            if let t = state.track {
+                let recs = f.recommendations ?? []
                 s.append(NSAttributedString(string: L("Jestli se ti líbí:", "If you like it:") + "\n", attributes: bold))
+                // First: the artist's own page in Apple Music.
+                s.append(NSAttributedString(string: "•  ", attributes: [.font: NSFont.systemFont(ofSize: 13), .paragraphStyle: recPara]))
+                s.append(NSAttributedString(string: t.artist, attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .medium), .paragraphStyle: recPara,
+                    .link: URL(string: "songfacts://artist")!,
+                    .toolTip: L("Otevřít interpreta v Apple Music", "Open the artist in Apple Music")]))
+                s.append(NSAttributedString(string: L(" – vše od interpreta v Apple Music", " – everything by the artist in Apple Music") + "\n", attributes: [
+                    .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: recPara]))
                 for (i, r) in recs.enumerated() {
                     s.append(NSAttributedString(string: "•  ", attributes: [.font: NSFont.systemFont(ofSize: 13), .paragraphStyle: recPara]))
                     s.append(NSAttributedString(string: r.title, attributes: [
