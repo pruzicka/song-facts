@@ -5,7 +5,7 @@ A tiny macOS menu bar app that tells you the story behind the song playing in **
 When a track has been playing for a few seconds, SongFacts asks [Claude Code](https://claude.com/claude-code) (with web search) to look it up. It writes a few short paragraphs: what the track is, who's behind it, interesting connections (films, covers, charts, common mix-ups) and what to listen to next. They show up in a small panel under the ♪ icon.
 
 <p align="center">
-  <img src="docs/screenshot.png" width="391" alt="SongFacts panel showing background info about a song">
+  <img src="docs/screenshot.png" width="720" alt="SongFacts panel showing background info about a song">
 </p>
 
 ## Features

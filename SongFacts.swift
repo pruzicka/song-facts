@@ -885,7 +885,11 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
                 if let h = sec.heading, !h.isEmpty {
                     s.append(NSAttributedString(string: h + "\n", attributes: bold))
                 }
-                s.append(NSAttributedString(string: sec.text + "\n", attributes: body))
+                // Collapse blank lines inside a section into normal paragraph breaks.
+                let text = sec.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: #"\n\s*\n+"#, with: "\n", options: .regularExpression)
+                guard !text.isEmpty else { continue }
+                s.append(NSAttributedString(string: text + "\n", attributes: body))
             }
             if let recs = f.recommendations, !recs.isEmpty {
                 s.append(NSAttributedString(string: L("Jestli se ti líbí:", "If you like it:") + "\n", attributes: bold))
