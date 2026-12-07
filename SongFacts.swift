@@ -79,6 +79,74 @@ let claudeTimeout: TimeInterval = 150
 // MARK: - Settings (UserDefaults)
 
 enum AutoOpen: String, CaseIterable { case always, newOnly, never }
+
+enum Provider: String, CaseIterable {
+    case claude, codex, opencode, openai
+    var title: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .codex: return "Codex (OpenAI)"
+        case .opencode: return "opencode"
+        case .openai: return L("OpenAI-kompatibilní API", "OpenAI-compatible API")
+        }
+    }
+    var cliName: String? {
+        switch self {
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .opencode: return "opencode"
+        case .openai: return nil
+        }
+    }
+    var modelSuggestions: [String] {
+        switch self {
+        case .claude: return ["haiku", "sonnet", "opus"]
+        default: return []
+        }
+    }
+}
+
+/// API presets for the OpenAI-compatible provider: (name, base URL, searches the web).
+let apiPresets: [(String, String, Bool)] = [
+    ("OpenAI", "https://api.openai.com/v1", false),
+    ("OpenRouter", "https://openrouter.ai/api/v1", false),
+    ("Perplexity", "https://api.perplexity.ai", true),
+    ("Groq", "https://api.groq.com/openai/v1", false),
+    ("Ollama", "http://localhost:11434/v1", false),
+    ("LM Studio", "http://localhost:1234/v1", false),
+]
+
+/// Finds a CLI in the usual install locations (GUI apps don't get the shell PATH).
+func findExecutable(_ name: String) -> String? {
+    let dirs = ["\(home.path)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "\(home.path)/.npm-global/bin", "\(home.path)/.bun/bin"]
+    return dirs.map { "\($0)/\(name)" }.first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+// MARK: - Keychain (API keys never go to UserDefaults)
+
+enum Keychain {
+    static let service = "com.pruzicka.song-facts"
+    private static func base(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    }
+    static func get(_ account: String) -> String? {
+        var q = base(account)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+    static func set(_ value: String, _ account: String) {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard v != (get(account) ?? "") else { return }
+        SecItemDelete(base(account) as CFDictionary)
+        guard !v.isEmpty else { return }
+        var add = base(account)
+        add[kSecValueData as String] = Data(v.utf8)
+        SecItemAdd(add as CFDictionary, nil)
+    }
+}
 enum Length: String, CaseIterable { case short, normal, long }
 
 enum Settings {
@@ -99,10 +167,39 @@ enum Settings {
         get { Length(rawValue: d.string(forKey: "length") ?? "") ?? .normal }
         set { d.set(newValue.rawValue, forKey: "length") }
     }
-    static var model: String {
-        get { d.string(forKey: "model") ?? "sonnet" }
-        set { d.set(newValue, forKey: "model") }
+    /// Set by the --test CLI flags; never persisted.
+    static var providerOverride: Provider?
+    static var modelOverride: String?
+
+    static var provider: Provider {
+        get { providerOverride ?? Provider(rawValue: d.string(forKey: "provider") ?? "") ?? .claude }
+        set { d.set(newValue.rawValue, forKey: "provider") }
     }
+    /// Model per provider; empty = the tool's own default. ("model" is the pre-v3 Claude key.)
+    static func model(_ p: Provider) -> String {
+        if let m = modelOverride { return m }
+        return d.string(forKey: "model.\(p.rawValue)") ?? (p == .claude ? (d.string(forKey: "model") ?? "sonnet") : "")
+    }
+    static func setModel(_ m: String, for p: Provider) {
+        d.set(m.trimmingCharacters(in: .whitespaces), forKey: "model.\(p.rawValue)")
+    }
+    static var testBaseURL: String?
+    static var openaiBaseURL: String {
+        get { testBaseURL ?? d.string(forKey: "openaiBaseURL") ?? "https://api.openai.com/v1" }
+        set { d.set(newValue.trimmingCharacters(in: .whitespaces), forKey: "openaiBaseURL") }
+    }
+    static var openaiWebSearch: Bool {
+        get { d.object(forKey: "openaiWebSearch") as? Bool ?? false }
+        set { d.set(newValue, forKey: "openaiWebSearch") }
+    }
+    /// Whether the active provider can search the web (changes the prompt).
+    static var hasWebSearch: Bool {
+        switch provider {
+        case .claude, .codex, .opencode: return true
+        case .openai: return openaiWebSearch || model(.openai).hasSuffix(":online")
+        }
+    }
+    static var openaiKeyAccount: String { URL(string: openaiBaseURL)?.host ?? openaiBaseURL }
     static var language: String {   // "cs" | "en"
         get { d.string(forKey: "language") ?? "cs" }
         set { d.set(newValue, forKey: "language") }
@@ -139,7 +236,7 @@ func L(_ cs: String, _ en: String) -> String { Settings.language == "en" ? en : 
 
 // MARK: - Prompt
 
-func buildPrompt(_ t: Track) -> String {
+func buildPrompt(_ t: Track, web: Bool = Settings.hasWebSearch) -> String {
     let lengthHint: String
     switch Settings.length {
     case .short: lengthHint = "60–90 slov, jen to nejzajímavější"
@@ -152,7 +249,8 @@ func buildPrompt(_ t: Track) -> String {
     Interpret: \(t.artist)
     Album: \(t.album)
 
-    Najdi na webu (použij WebSearch, případně WebFetch) zajímavosti o této skladbě a napiš mi je česky, \
+    \(web ? "Najdi na webu (použij svůj nástroj pro vyhledávání na webu)" : "Nemáš přístup k webu, takže napiš jen to, co o skladbě víš opravdu jistě (radši méně, ale správně), a")\
+     zajímavosti o této skladbě a napiš mi je česky, \
     konverzačně, jako kamarád, který se v hudbě vyzná. Celkem zhruba \(lengthHint).
     \(Settings.language == "en" ? "DŮLEŽITÉ: Celou odpověď (všechny texty v JSON) napiš ANGLICKY." : "")
 
@@ -165,7 +263,7 @@ func buildPrompt(_ t: Track) -> String {
 
     Pravidla:
     - I u doporučení ověř, z jakého alba/roku dílo je – nepřiřazuj skladby ke špatným albům.
-    - Uváděj jen fakta, která jsi ověřil na webu. Nic si nevymýšlej. Když si nejsi jistý, radši to vynech.
+    - Uváděj jen fakta, která jsi ověřil\(web ? " na webu" : " – žádné odhady data, čísel ani žebříčků"). Nic si nevymýšlej. Když si nejsi jistý, radši to vynech.
     - Pokud skladbu nenajdeš, napiš to krátce a řekni aspoň něco ověřeného o interpretovi.
     - Krátké odstavce, žádné markdown formátování (žádné **, #, odrážky).
 
@@ -188,95 +286,225 @@ func buildPrompt(_ t: Track) -> String {
     """
 }
 
-// MARK: - Claude runner
+// MARK: - AI runner (Claude Code, Codex, opencode, OpenAI-compatible API)
 
-final class ClaudeRunner {
+func runnerError(_ msg: String) -> NSError {
+    NSError(domain: "SongFacts", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+}
+
+/// Pulls the Facts JSON out of a model's reply, tolerating prose, code fences or plain text.
+func parseFacts(text raw: String) throws -> Facts {
+    let text = raw.replacingOccurrences(of: "\u{1B}\\[[0-9;?]*[A-Za-z]", with: "", options: .regularExpression)
+    if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"),
+       let facts = try? JSONDecoder().decode(Facts.self, from: Data(text[start...end].utf8)) {
+        return facts
+    }
+    let plain = text.components(separatedBy: "\n").filter { !$0.hasPrefix("> ") }
+        .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !plain.isEmpty else { throw runnerError(L("Model nevrátil žádný text", "The model returned no text")) }
+    return Facts(sections: [.init(heading: nil, text: plain)], recommendations: nil)
+}
+
+/// JSON schema for Codex --output-schema (strict: every property required).
+let factsSchema = """
+{"type":"object","additionalProperties":false,"required":["sections","recommendations"],"properties":{\
+"sections":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["heading","text"],\
+"properties":{"heading":{"type":["string","null"]},"text":{"type":"string"}}}},\
+"recommendations":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","why"],\
+"properties":{"title":{"type":"string"},"why":{"type":"string"}}}}}}
+"""
+
+final class AIRunner {
     private var process: Process?
+    private var task: URLSessionDataTask?
+    private var token = UUID()
     private(set) var track: Track?
 
-    var isBusy: Bool { process?.isRunning ?? false }
+    var isBusy: Bool { track != nil }
 
     func cancel() {
-        if let p = process, p.isRunning {
-            log("cancelling running claude")
-            p.terminate()
-        }
-        process = nil
-        track = nil
+        if let p = process, p.isRunning { log("cancelling running lookup"); p.terminate() }
+        task?.cancel()
+        process = nil; task = nil; track = nil
+        token = UUID()
     }
 
-    func run(_ track: Track, completion: @escaping (Result<Facts, Error>) -> Void) {
+    func run(_ t: Track, completion: @escaping (Result<Facts, Error>) -> Void) {
         cancel()
-        self.track = track
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: claudePath)
-        p.arguments = [
-            "-p", buildPrompt(track),
-            "--model", Settings.model,
-            "--allowedTools", "WebSearch,WebFetch",
-            "--strict-mcp-config",
-            // Don't load the user's settings, plugins, hooks or skills: they can touch ~/Documents
-            // etc., which macOS attributes to SongFacts (repeated "access Documents" prompts).
-            "--setting-sources", "local",
-            "--disable-slash-commands",
-            "--output-format", "json",
-        ]
-        p.currentDirectoryURL = cacheDir
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "\(home.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        p.environment = env
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        process = p
-
-        let timeout = DispatchWorkItem { [weak p] in
-            if let p = p, p.isRunning { log("claude timeout"); p.terminate() }
-        }
-
-        DispatchQueue.global().async {
-            do { try p.run() } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
-                return
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + claudeTimeout, execute: timeout)
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            timeout.cancel()
-            let result: Result<Facts, Error>
-            if p.terminationReason == .uncaughtSignal || (p.terminationStatus != 0 && data.isEmpty) {
-                result = .failure(NSError(domain: "SongFacts", code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: L("claude skončil (status \(p.terminationStatus))", "claude exited (status \(p.terminationStatus))")]))
-            } else {
-                result = Result { try Self.parse(data) }
-            }
+        track = t
+        let my = UUID()
+        token = my
+        let finish: (Result<Facts, Error>) -> Void = { result in
             DispatchQueue.main.async {
-                // Ignore results from a process that was cancelled/replaced.
-                guard self.process === p else { return }
-                self.process = nil
-                self.track = nil
+                guard self.token == my else { return }   // cancelled or replaced
+                self.process = nil; self.task = nil; self.track = nil
                 completion(result)
             }
         }
+        let provider = Settings.provider
+        let model = Settings.model(provider)
+        let prompt = buildPrompt(t)
+        log("lookup via \(provider.rawValue)\(model.isEmpty ? "" : " (\(model))"): \(t.name) — \(t.artist)")
+
+        switch provider {
+        case .openai:
+            runHTTP(prompt: prompt, model: model, finish)
+        case .claude, .codex, .opencode:
+            guard let exe = findExecutable(provider.cliName!) else {
+                finish(.failure(runnerError(L("\(provider.cliName!) nenalezen – nainstaluj ho, nebo vyber jiný zdroj AI v Nastavení.",
+                                               "\(provider.cliName!) not found – install it or pick another AI provider in Settings."))))
+                return
+            }
+            var args: [String]
+            var outFile: URL?
+            switch provider {
+            case .claude:
+                args = ["-p", prompt, "--model", model.isEmpty ? "sonnet" : model,
+                        "--allowedTools", "WebSearch,WebFetch", "--strict-mcp-config",
+                        // Don't load the user's settings, plugins, hooks or skills: they can touch ~/Documents
+                        // etc., which macOS attributes to SongFacts (repeated "access Documents" prompts).
+                        "--setting-sources", "local", "--disable-slash-commands",
+                        "--output-format", "json"]
+            case .codex:
+                let schema = cacheDir.appendingPathComponent("facts-schema.json")
+                try? factsSchema.write(to: schema, atomically: true, encoding: .utf8)
+                let out = cacheDir.appendingPathComponent("codex-\(my.uuidString).txt")
+                outFile = out
+                args = ["--search", "exec", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config",
+                        "-s", "read-only", "-C", cacheDir.path,
+                        "--output-schema", schema.path, "-o", out.path]
+                if !model.isEmpty { args += ["-m", model] }
+                args.append(prompt)
+            default:   // opencode (logs to stderr so failures have a readable reason)
+                args = ["run", "--pure", "--print-logs", "--log-level", "ERROR"]
+                if !model.isEmpty { args += ["-m", model] }
+                args.append(prompt)
+            }
+            runCLI(exe: exe, args: args, outFile: outFile, provider: provider, finish)
+        }
     }
 
-    static func parse(_ data: Data) throws -> Facts {
-        guard let outer = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let text = outer["result"] as? String else {
-            throw NSError(domain: "SongFacts", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: L("Neočekávaný výstup z claude", "Unexpected output from claude")])
+    private func runCLI(exe: String, args: [String], outFile: URL?, provider: Provider,
+                        _ finish: @escaping (Result<Facts, Error>) -> Void) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        p.currentDirectoryURL = cacheDir
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "\(home.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["NO_COLOR"] = "1"
+        p.environment = env
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        process = p
+
+        let timeout = DispatchWorkItem { [weak p] in
+            if let p = p, p.isRunning { log("lookup timeout"); p.terminate() }
         }
-        if (outer["is_error"] as? Bool) == true {
-            throw NSError(domain: "SongFacts", code: 3, userInfo: [NSLocalizedDescriptionKey: text])
+        DispatchQueue.global().async {
+            do { try p.run() } catch { finish(.failure(error)); return }
+            DispatchQueue.global().asyncAfter(deadline: .now() + claudeTimeout, execute: timeout)
+            var errData = Data()
+            let errRead = DispatchWorkItem { errData = err.fileHandleForReading.readDataToEndOfFile() }
+            DispatchQueue.global().async(execute: errRead)
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            errRead.wait()
+            timeout.cancel()
+
+            let stderrTail = Self.readableError(String(decoding: errData, as: UTF8.self), provider: provider)
+            if p.terminationReason == .uncaughtSignal {
+                finish(.failure(runnerError(L("Hledání bylo přerušeno", "Lookup was interrupted")))); return
+            }
+            do {
+                let text: String
+                switch provider {
+                case .claude:
+                    guard let outer = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let result = outer["result"] as? String else {
+                        throw runnerError(stderrTail.isEmpty ? L("Neočekávaný výstup z claude", "Unexpected output from claude") : stderrTail)
+                    }
+                    if (outer["is_error"] as? Bool) == true { throw runnerError(result) }
+                    text = result
+                case .codex:
+                    let file = outFile.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+                    if let f = outFile { try? FileManager.default.removeItem(at: f) }
+                    text = file.isEmpty ? String(decoding: data, as: UTF8.self) : file
+                default:
+                    text = String(decoding: data, as: UTF8.self)
+                }
+                let hasReply = text.contains("{") || !text.components(separatedBy: "\n")
+                    .filter({ !$0.hasPrefix("> ") && !$0.trimmingCharacters(in: .whitespaces).isEmpty
+                              && !$0.contains("\u{1B}") }).isEmpty
+                if !hasReply || (p.terminationStatus != 0 && !text.contains("{")) {
+                    throw runnerError(stderrTail.isEmpty ? "exit \(p.terminationStatus)" : stderrTail)
+                }
+                finish(.success(try parseFacts(text: text)))
+            } catch {
+                finish(.failure(error))
+            }
         }
-        // Extract the JSON object even if the model wrapped it in prose or code fences.
-        if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"),
-           let facts = try? JSONDecoder().decode(Facts.self, from: Data(text[start...end].utf8)) {
-            return facts
+    }
+
+    /// Turns a CLI's stderr into one human-readable line (+ a hint for known problems).
+    static func readableError(_ stderr: String, provider: Provider) -> String {
+        let lines = stderr.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        // opencode: "... error=OpenCode 1.18.0 or newer is required ... stack=..."
+        if let l = lines.last(where: { $0.contains(" error=") }),
+           let m = l.range(of: #"error=(.*?)( stack=|$)"#, options: .regularExpression) {
+            var e = String(l[m]).replacingOccurrences(of: "error=", with: "")
+            e = e.replacingOccurrences(of: " stack=", with: "")
+            if e.hasPrefix("{"), let d = e.data(using: .utf8),
+               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let msg = ((j["error"] as? [String: Any])?["message"] as? String) { e = msg }
+            return e + (e.contains("newer is required") ? L(" – aktualizuj opencode.", " – update opencode.") : "")
         }
-        // Fallback: show the raw text as a single section.
-        return Facts(sections: [.init(heading: nil, text: text.trimmingCharacters(in: .whitespacesAndNewlines))],
-                     recommendations: nil)
+        // Rust-style log prefix: "2026-…Z ERROR some::module: message"
+        guard var line = lines.last(where: { $0.localizedCaseInsensitiveContains("error") }) ?? lines.last else { return "" }
+        line = line.replacingOccurrences(of: #"^\S+Z\s+ERROR\s+\S+:\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"^ERROR:\s*"#, with: "", options: .regularExpression)
+        if provider == .codex, line.localizedCaseInsensitiveContains("sign in") || line.localizedCaseInsensitiveContains("log in")
+            || line.localizedCaseInsensitiveContains("token") {
+            line += L(" – spusť v Terminálu: codex login", " – run in Terminal: codex login")
+        }
+        return line
+    }
+
+    private func runHTTP(prompt: String, model: String, _ finish: @escaping (Result<Facts, Error>) -> Void) {
+        let base = Settings.openaiBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: base + "/chat/completions"), url.scheme != nil else {
+            finish(.failure(runnerError(L("Neplatná URL API", "Invalid API URL")))); return
+        }
+        guard !model.isEmpty else {
+            finish(.failure(runnerError(L("Zadej v Nastavení název modelu", "Enter a model name in Settings")))); return
+        }
+        var req = URLRequest(url: url, timeoutInterval: claudeTimeout)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let key = Keychain.get(Settings.openaiKeyAccount), !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "model": model,
+            "messages": [["role": "user", "content": prompt]],
+        ])
+        let t = URLSession.shared.dataTask(with: req) { data, resp, error in
+            if let error = error { finish(.failure(error)); return }
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
+                let msg = ((json?["error"] as? [String: Any])?["message"] as? String)
+                    ?? (json?["error"] as? String)
+                    ?? data.map { String(decoding: $0.prefix(200), as: UTF8.self) } ?? ""
+                finish(.failure(runnerError("HTTP \(status): \(msg)"))); return
+            }
+            let content = ((json?["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])?["content"] as? String ?? ""
+            finish(Result { try parseFacts(text: content) })
+        }
+        task = t
+        t.resume()
     }
 }
 
@@ -661,6 +889,7 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
     var onLanguageChanged: (() -> Void)?
     var onHotkeyChanged: (() -> Void)?
     var onCacheCleared: (() -> Void)?
+    var onOpenSettings: ((Int) -> Void)?   // tab index: 0 general, 1 AI
     var songURL: (() -> URL?)?
 
     private var state: State = .idle
@@ -814,43 +1043,24 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
             i.state = on ? .on : .off
             m.addItem(i)
         }
+        let openSettings: (Int) -> Void = { [weak self] tab in
+            (self?.view.window as? FactsPanel)?.dismiss()   // the panel floats above windows
+            self?.onOpenSettings?(tab)
+        }
+        let settingsItem = ClosureMenuItem(title: L("Nastavení…", "Settings…")) { openSettings(0) }
+        settingsItem.keyEquivalent = ","
+        m.addItem(settingsItem)
+        let p = Settings.provider, model = Settings.model(p)
+        item("AI: \(p.title)\(model.isEmpty ? "" : " · \(model)")\(Settings.hasWebSearch ? "" : L(" (bez webu)", " (no web)"))", false) { openSettings(1) }
+        m.addItem(.separator())
         header(L("Okýnko se otevře samo", "Open popup automatically"))
         item(L("Vždy", "Always"), Settings.autoOpen == .always) { Settings.autoOpen = .always }
         item(L("Jen u nových písniček", "Only for new songs"), Settings.autoOpen == .newOnly) { Settings.autoOpen = .newOnly }
         item(L("Nikdy – jen po kliknutí", "Never – only on click"), Settings.autoOpen == .never) { Settings.autoOpen = .never }
         m.addItem(.separator())
-        header(L("Samo se zavře po", "Close automatically after"))
-        for (t, v) in [("15 s", 15), ("30 s", 30), ("60 s", 60), (L("Nezavírat", "Don't close"), 0)] {
-            item(t, Settings.autoCloseSeconds == v) { Settings.autoCloseSeconds = v }
-        }
-        m.addItem(.separator())
-        header(L("Začít hledat, když skladba hraje", "Start searching after the song plays"))
-        for (t, v) in [("5 s", 5), ("10 s", 10), ("30 s", 30), ("60 s", 60)] {
-            item(t, Settings.debounceSeconds == v) { Settings.debounceSeconds = v }
-        }
-        m.addItem(.separator())
-        header(L("Délka textu", "Text length"))
-        item(L("Krátce", "Short"), Settings.length == .short) { Settings.length = .short }
-        item(L("Normálně", "Normal"), Settings.length == .normal) { Settings.length = .normal }
-        item(L("Podrobně", "Detailed"), Settings.length == .long) { Settings.length = .long }
-        m.addItem(.separator())
-        header("Model")
-        item(L("Haiku – nejrychlejší", "Haiku – fastest"), Settings.model == "haiku") { Settings.model = "haiku" }
-        item(L("Sonnet – vyvážený", "Sonnet – balanced"), Settings.model == "sonnet") { Settings.model = "sonnet" }
-        item(L("Opus – nejdůkladnější", "Opus – most thorough"), Settings.model == "opus") { Settings.model = "opus" }
-        m.addItem(.separator())
         header(L("Jazyk", "Language"))
         item("Čeština", Settings.language == "cs") { [weak self] in Settings.language = "cs"; self?.onLanguageChanged?() }
         item("English", Settings.language == "en") { [weak self] in Settings.language = "en"; self?.onLanguageChanged?() }
-        m.addItem(.separator())
-        item(L("Přednačítat další skladbu", "Prefetch next song"), Settings.prefetch) { Settings.prefetch.toggle() }
-        item(L("Zkratka \(Settings.hotkeyLabel)", "Shortcut \(Settings.hotkeyLabel)"), Settings.hotkey) { [weak self] in
-            Settings.hotkey.toggle(); self?.onHotkeyChanged?()
-        }
-        item(L("Změnit zkratku…", "Change shortcut…"), false) { [weak self] in
-            (self?.view.window as? FactsPanel)?.dismiss()   // the panel floats above dialogs
-            _ = ShortcutRecorder.run()
-        }
         m.addItem(.separator())
         item(L("Smazat cache", "Clear cache"), false) { [weak self] in Store.clear(); self?.onCacheCleared?() }
         item(L("Ukončit SongFacts", "Quit SongFacts"), false) { NSApp.terminate(nil) }
@@ -940,6 +1150,343 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
+// MARK: - Settings window
+
+final class ClosureButton: NSButton {
+    var handler: (() -> Void)?
+    @objc func fire() { handler?() }
+    static func make(_ title: String, checkbox: Bool = false, on: Bool = false, _ h: @escaping () -> Void) -> ClosureButton {
+        let b = ClosureButton()
+        if checkbox { b.setButtonType(.switch) } else { b.bezelStyle = .rounded }
+        b.title = title
+        b.state = on ? .on : .off
+        b.handler = h
+        b.target = b
+        b.action = #selector(fire)
+        return b
+    }
+}
+
+final class ClosurePopUp: NSPopUpButton {
+    var values: [Any] = []
+    var handler: ((Any) -> Void)?
+    static func make<T: Equatable>(_ items: [(String, T)], selected: T, _ h: @escaping (T) -> Void) -> ClosurePopUp {
+        let p = ClosurePopUp(frame: .zero, pullsDown: false)
+        for (t, _) in items { p.addItem(withTitle: t) }
+        p.values = items.map { $0.1 }
+        p.selectItem(at: max(0, items.firstIndex { $0.1 == selected } ?? 0))
+        p.handler = { h($0 as! T) }
+        p.target = p
+        p.action = #selector(changed)
+        return p
+    }
+    @objc func changed() { handler?(values[indexOfSelectedItem]) }
+}
+
+final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSComboBoxDelegate {
+    var onLanguageChanged: (() -> Void)?
+    var onHotkeyChanged: (() -> Void)?
+
+    private var tabs = NSTabView()
+    private var modelBox = NSComboBox()
+    private var urlField = NSTextField()
+    private var keyField = NSSecureTextField()
+    private var webCheck = NSButton()
+    private var statusLabel = NSTextField(wrappingLabelWithString: "")
+    private var testResult = NSTextField(wrappingLabelWithString: "")
+    private var testButton = NSButton()
+    private var apiRows: [NSGridRow] = []
+    private let testRunner = AIRunner()
+    private static var opencodeModels: [String]?
+
+    init() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 420),
+                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        super.init(window: w)
+        w.delegate = self
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(tab: Int) {
+        build()
+        tabs.selectTabViewItem(at: tab)
+        if window?.isVisible != true { window?.center() }
+        NSApp.activate(ignoringOtherApps: true)   // user asked for the window
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ n: Notification) { saveKey() }
+
+    // MARK: Building
+
+    private func label(_ s: String) -> NSTextField {
+        let l = NSTextField(labelWithString: s)
+        l.alignment = .right
+        return l
+    }
+
+    private func grid(_ rows: [[NSView]]) -> NSGridView {
+        let g = NSGridView(views: rows)
+        g.rowSpacing = 10
+        g.columnSpacing = 10
+        g.column(at: 0).xPlacement = .trailing
+        g.rowAlignment = .firstBaseline
+        g.translatesAutoresizingMaskIntoConstraints = false
+        return g
+    }
+
+    private func tabItem(_ title: String, _ g: NSGridView) -> NSTabViewItem {
+        let item = NSTabViewItem()
+        item.label = title
+        let v = NSView()
+        v.addSubview(g)
+        NSLayoutConstraint.activate([
+            g.topAnchor.constraint(equalTo: v.topAnchor, constant: 20),
+            g.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 20),
+            g.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor, constant: -20),
+        ])
+        item.view = v
+        return item
+    }
+
+    private func build() {
+        let selected = tabs.selectedTabViewItem.map { tabs.indexOfTabViewItem($0) } ?? 0
+        window?.title = L("Nastavení SongFacts", "SongFacts Settings")
+        tabs = NSTabView()
+        tabs.addTabViewItem(tabItem(L("Obecné", "General"), generalGrid()))
+        tabs.addTabViewItem(tabItem("AI", aiGrid()))
+        window?.contentView = tabs
+        tabs.selectTabViewItem(at: selected)
+        refreshAI()
+    }
+
+    private func generalGrid() -> NSGridView {
+        let autoOpen = ClosurePopUp.make([(L("Vždy", "Always"), AutoOpen.always),
+                                          (L("Jen u nových písniček", "Only for new songs"), .newOnly),
+                                          (L("Nikdy – jen po kliknutí", "Never – only on click"), .never)],
+                                         selected: Settings.autoOpen) { Settings.autoOpen = $0 }
+        let autoClose = ClosurePopUp.make([("15 s", 15), ("30 s", 30), ("60 s", 60), (L("Nezavírat", "Don't close"), 0)],
+                                          selected: Settings.autoCloseSeconds) { Settings.autoCloseSeconds = $0 }
+        let debounce = ClosurePopUp.make([("5 s", 5), ("10 s", 10), ("30 s", 30), ("60 s", 60)],
+                                         selected: Settings.debounceSeconds) { Settings.debounceSeconds = $0 }
+        let length = ClosurePopUp.make([(L("Krátce", "Short"), Length.short), (L("Normálně", "Normal"), .normal),
+                                        (L("Podrobně", "Detailed"), .long)],
+                                       selected: Settings.length) { Settings.length = $0 }
+        let lang = ClosurePopUp.make([("Čeština", "cs"), ("English", "en")], selected: Settings.language) { [weak self] in
+            Settings.language = $0
+            self?.onLanguageChanged?()
+            self?.build()
+        }
+        let prefetch = ClosureButton.make(L("Přednačítat další skladbu z alba/playlistu", "Prefetch the next song of the album/playlist"),
+                                          checkbox: true, on: Settings.prefetch) { Settings.prefetch.toggle() }
+        let hk = ClosureButton.make(Settings.hotkeyLabel, checkbox: true, on: Settings.hotkey) { [weak self] in
+            Settings.hotkey.toggle(); self?.onHotkeyChanged?()
+        }
+        let change = ClosureButton.make(L("Změnit…", "Change…")) { [weak self] in
+            _ = ShortcutRecorder.run(); self?.build()
+        }
+        let hkRow = NSStackView(views: [hk, change])
+        hkRow.spacing = 12
+        return grid([
+            [label(L("Okýnko se otevře samo:", "Open popup automatically:")), autoOpen],
+            [label(L("Samo se zavře po:", "Close automatically after:")), autoClose],
+            [label(L("Začít hledat, když skladba hraje:", "Start searching after the song plays:")), debounce],
+            [label(L("Délka textu:", "Text length:")), length],
+            [label(L("Jazyk:", "Language:")), lang],
+            [NSGridCell.emptyContentView, prefetch],
+            [label(L("Klávesová zkratka:", "Keyboard shortcut:")), hkRow],
+        ])
+    }
+
+    private func aiGrid() -> NSGridView {
+        let provider = ClosurePopUp.make(Provider.allCases.map { ($0.title, $0) }, selected: Settings.provider) { [weak self] in
+            self?.saveKey()
+            Settings.provider = $0
+            self?.refreshAI()
+        }
+        modelBox = NSComboBox()
+        modelBox.delegate = self
+        modelBox.completes = true
+        modelBox.widthAnchor.constraint(equalToConstant: 300).isActive = true
+
+        let currentPreset = apiPresets.firstIndex { $0.1 == Settings.openaiBaseURL } ?? apiPresets.count
+        let preset = ClosurePopUp.make(apiPresets.enumerated().map { ($0.element.0, $0.offset) } + [(L("Vlastní", "Custom"), apiPresets.count)],
+                                       selected: currentPreset) { [weak self] i in
+            guard let self = self, i < apiPresets.count else { return }
+            self.saveKey()
+            Settings.openaiBaseURL = apiPresets[i].1
+            Settings.openaiWebSearch = apiPresets[i].2
+            self.refreshAI()
+        }
+        urlField = NSTextField(string: Settings.openaiBaseURL)
+        urlField.delegate = self
+        urlField.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        keyField = NSSecureTextField()
+        keyField.delegate = self
+        keyField.placeholderString = L("není potřeba pro Ollama / LM Studio", "not needed for Ollama / LM Studio")
+        keyField.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        webCheck = ClosureButton.make(L("Model umí hledat na webu (Perplexity, OpenRouter …:online)",
+                                        "Model can search the web (Perplexity, OpenRouter …:online)"),
+                                      checkbox: true, on: Settings.openaiWebSearch) { [weak self] in
+            Settings.openaiWebSearch.toggle(); self?.refreshAI()
+        }
+        statusLabel = NSTextField(wrappingLabelWithString: "")
+        statusLabel.preferredMaxLayoutWidth = 330
+        statusLabel.textColor = .secondaryLabelColor
+        testButton = ClosureButton.make(L("Otestovat", "Test")) { [weak self] in self?.runTest() }
+        testResult = NSTextField(wrappingLabelWithString: "")
+        testResult.preferredMaxLayoutWidth = 330
+        testResult.textColor = .secondaryLabelColor
+
+        let g = grid([
+            [label(L("Zdroj AI:", "AI provider:")), provider],
+            [label("Model:"), modelBox],
+            [label("API:"), preset],
+            [label("URL:"), urlField],
+            [label(L("API klíč:", "API key:")), keyField],
+            [NSGridCell.emptyContentView, webCheck],
+            [NSGridCell.emptyContentView, statusLabel],
+            [NSGridCell.emptyContentView, testButton],
+            [NSGridCell.emptyContentView, testResult],
+        ])
+        apiRows = (2...5).map { g.row(at: $0) }
+        return g
+    }
+
+    // MARK: State
+
+    private func refreshAI() {
+        let p = Settings.provider
+        for row in apiRows { row.isHidden = p != .openai }
+        urlField.stringValue = Settings.openaiBaseURL
+        keyField.stringValue = Keychain.get(Settings.openaiKeyAccount) ?? ""
+        (webCheck as NSButton).state = Settings.openaiWebSearch ? .on : .off
+        modelBox.stringValue = Settings.model(p)
+        modelBox.placeholderString = p == .openai ? L("např. gpt-5-mini, sonar, llama3.2", "e.g. gpt-5-mini, sonar, llama3.2")
+                                                  : L("výchozí model nástroje", "the tool's default model")
+        setModelSuggestions(p.modelSuggestions)
+        testResult.stringValue = ""
+
+        var status: [String] = []
+        if let cli = p.cliName {
+            if let path = findExecutable(cli) {
+                status.append("✓ \(path)")
+            } else {
+                status.append(L("✗ \(cli) nenalezen – nainstaluj ho.", "✗ \(cli) not found – install it."))
+            }
+        }
+        switch p {
+        case .claude: status.append(L("Hledá na webu. Jde přes tvé předplatné Claude.", "Searches the web. Uses your Claude plan."))
+        case .codex: status.append(L("Hledá na webu. Jde přes předplatné ChatGPT – přihlášení: codex login.",
+                                     "Searches the web. Uses your ChatGPT plan – sign in with: codex login."))
+        case .opencode: status.append(L("Model zadej jako poskytovatel/model (opencode models). Hledání na webu záleží na modelu a nastavení opencode.",
+                                        "Enter the model as provider/model (opencode models). Web search depends on the model and opencode setup."))
+            loadOpencodeModels()
+        case .openai:
+            status.append(Settings.hasWebSearch
+                ? L("Model hledá na webu.", "The model searches the web.")
+                : L("⚠︎ Bez hledání na webu: model píše jen z paměti, takže je vyšší riziko nepřesností.",
+                    "⚠︎ No web search: the model writes from memory only, so mistakes are more likely."))
+            loadAPIModels()
+        }
+        statusLabel.stringValue = status.joined(separator: "\n")
+    }
+
+    private func setModelSuggestions(_ items: [String]) {
+        modelBox.removeAllItems()
+        modelBox.addItems(withObjectValues: items)
+        modelBox.numberOfVisibleItems = min(max(items.count, 1), 15)
+    }
+
+    private func loadOpencodeModels() {
+        if let cached = Self.opencodeModels { setModelSuggestions(cached); return }
+        guard let exe = findExecutable("opencode") else { return }
+        DispatchQueue.global().async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: exe)
+            p.arguments = ["models"]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return }
+            let lines = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.contains("/") }
+            DispatchQueue.main.async {
+                Self.opencodeModels = lines
+                if Settings.provider == .opencode { self.setModelSuggestions(lines) }
+            }
+        }
+    }
+
+    private func loadAPIModels() {
+        let base = Settings.openaiBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: base + "/models") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        if let key = Keychain.get(Settings.openaiKeyAccount), !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            let ids = ((data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["data"] as? [[String: Any]] ?? [])
+                .compactMap { $0["id"] as? String }.sorted()
+            DispatchQueue.main.async {
+                if Settings.provider == .openai, !ids.isEmpty { self.setModelSuggestions(ids) }
+            }
+        }.resume()
+    }
+
+    private func saveKey() {
+        guard Settings.provider == .openai else { return }
+        Keychain.set(keyField.stringValue, Settings.openaiKeyAccount)
+    }
+
+    private func runTest() {
+        saveKey()
+        Settings.setModel(modelBox.stringValue, for: Settings.provider)
+        testButton.isEnabled = false
+        testResult.textColor = .secondaryLabelColor
+        testResult.stringValue = L("Zkouším „Hallelujah“ (Jeff Buckley)…", "Trying “Hallelujah” (Jeff Buckley)…")
+        let start = Date()
+        testRunner.run(Track(name: "Hallelujah", artist: "Jeff Buckley", album: "Grace")) { [weak self] r in
+            guard let self = self else { return }
+            self.testButton.isEnabled = true
+            let secs = Int(Date().timeIntervalSince(start))
+            switch r {
+            case .success(let f):
+                let first = f.sections.first?.text ?? ""
+                let sentence = first.components(separatedBy: ". ").first ?? first
+                self.testResult.textColor = .labelColor
+                self.testResult.stringValue = "✓ \(secs) s – \(sentence.prefix(160))…"
+            case .failure(let e):
+                self.testResult.textColor = .systemRed
+                self.testResult.stringValue = "✗ \(e.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: Text fields
+
+    func controlTextDidChange(_ n: Notification) {
+        guard let f = n.object as? NSTextField else { return }
+        if f === modelBox { Settings.setModel(modelBox.stringValue, for: Settings.provider) }
+        if f === urlField { Settings.openaiBaseURL = urlField.stringValue }
+    }
+
+    func controlTextDidEndEditing(_ n: Notification) {
+        guard let f = n.object as? NSTextField else { return }
+        if f === keyField { saveKey(); loadAPIModels() }
+        if f === urlField {
+            keyField.stringValue = Keychain.get(Settings.openaiKeyAccount) ?? ""
+            loadAPIModels()
+        }
+    }
+
+    func comboBoxSelectionDidChange(_ n: Notification) {
+        guard let v = modelBox.objectValueOfSelectedItem as? String else { return }
+        Settings.setModel(v, for: Settings.provider)
+    }
+}
+
 // MARK: - Non-activating panel (shows without stealing focus from the frontmost app)
 
 final class FactsPanel: NSPanel {
@@ -1017,8 +1564,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     lazy var panel = FactsPanel(content: vc.view)
     let vc = FactsViewController()
-    let runner = ClaudeRunner()
-    let prefetcher = ClaudeRunner()
+    let runner = AIRunner()
+    let prefetcher = AIRunner()
+    lazy var settingsWindow = SettingsWindowController()
     var current: Track?
     var debounce: Timer?
     var autoCloseTimer: Timer?
@@ -1035,6 +1583,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         vc.onLanguageChanged = { [weak self] in self?.languageChanged() }
         vc.onHotkeyChanged = { setHotKey(enabled: Settings.hotkey) }
         vc.onCacheCleared = { [weak self] in self?.prefetched.removeAll() }
+        vc.onOpenSettings = { [weak self] tab in self?.settingsWindow.show(tab: tab) }
+        settingsWindow.onLanguageChanged = { [weak self] in self?.languageChanged() }
+        settingsWindow.onHotkeyChanged = { setHotKey(enabled: Settings.hotkey) }
         vc.songURL = { [weak self] in
             guard let t = self?.current else { return nil }
             return AppleCatalog.songCache[t.key]?.url
@@ -1260,7 +1811,14 @@ if let i = CommandLine.arguments.firstIndex(of: "--test"), i + 1 < CommandLine.a
     let p = CommandLine.arguments[i + 1].components(separatedBy: "|")
     let t = Track(name: p[0], artist: p.count > 1 ? p[1] : "", album: p.count > 2 ? p[2] : "")
     try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-    let runner = ClaudeRunner()
+    // Optional overrides (not persisted): --provider claude|codex|opencode|openai  --model NAME  --base-url URL
+    func arg(_ name: String) -> String? {
+        CommandLine.arguments.firstIndex(of: name).flatMap { $0 + 1 < CommandLine.arguments.count ? CommandLine.arguments[$0 + 1] : nil }
+    }
+    if let p = arg("--provider").flatMap(Provider.init(rawValue:)) { Settings.providerOverride = p }
+    if let m = arg("--model") { Settings.modelOverride = m }
+    if let u = arg("--base-url") { Settings.testBaseURL = u }
+    let runner = AIRunner()
     runner.run(t) { r in
         switch r {
         case .success(let f):
