@@ -215,6 +215,10 @@ final class ClaudeRunner {
             "--model", Settings.model,
             "--allowedTools", "WebSearch,WebFetch",
             "--strict-mcp-config",
+            // Don't load the user's settings, plugins, hooks or skills: they can touch ~/Documents
+            // etc., which macOS attributes to SongFacts (repeated "access Documents" prompts).
+            "--setting-sources", "local",
+            "--disable-slash-commands",
             "--output-format", "json",
         ]
         p.currentDirectoryURL = cacheDir
