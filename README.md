@@ -12,7 +12,7 @@ Ikona ♪ v menu baru. Když v Apple Music hraje písnička déle než 10 s, `cl
 - **Začít hledat, když skladba hraje:** 5 / 10 / 30 / 60 s (při přeskakování se nic nespouští)
 - **Délka textu:** krátce / normálně / podrobně
 - **Model:** Haiku / Sonnet / Opus
-- **Jazyk:** čeština / English
+- **Jazyk:** čeština / English (přeloží se i celé rozhraní a aktuální text se hned načte znovu)
 
 Nastavení se ukládá do `defaults read com.pruzicka.song-facts`.
 

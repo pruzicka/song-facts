@@ -79,6 +79,9 @@ func log(_ s: String) {
     FileHandle.standardError.write("[\(Date())] \(s)\n".data(using: .utf8)!)
 }
 
+/// UI string in the selected language.
+func L(_ cs: String, _ en: String) -> String { Settings.language == "en" ? en : cs }
+
 // MARK: - Prompt
 
 func buildPrompt(_ t: Track) -> String {
@@ -180,7 +183,7 @@ final class ClaudeRunner {
             let result: Result<Facts, Error>
             if p.terminationReason == .uncaughtSignal || (p.terminationStatus != 0 && data.isEmpty) {
                 result = .failure(NSError(domain: "SongFacts", code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "claude skončil (status \(p.terminationStatus))"]))
+                    userInfo: [NSLocalizedDescriptionKey: L("claude skončil (status \(p.terminationStatus))", "claude exited (status \(p.terminationStatus))")]))
             } else {
                 result = Result { try Self.parse(data) }
             }
@@ -197,7 +200,7 @@ final class ClaudeRunner {
         guard let outer = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let text = outer["result"] as? String else {
             throw NSError(domain: "SongFacts", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Neočekávaný výstup z claude"])
+                userInfo: [NSLocalizedDescriptionKey: L("Neočekávaný výstup z claude", "Unexpected output from claude")])
         }
         if (outer["is_error"] as? Bool) == true {
             throw NSError(domain: "SongFacts", code: 3, userInfo: [NSLocalizedDescriptionKey: text])
@@ -241,10 +244,10 @@ enum Store {
             md += s.text + "\n\n"
         }
         if let r = f.recommendations, !r.isEmpty {
-            md += "**Jestli se ti líbí:**\n" + r.map { "- \($0)" }.joined(separator: "\n") + "\n"
+            md += "**\(L("Jestli se ti líbí:", "If you like it:"))**\n" + r.map { "- \($0)" }.joined(separator: "\n") + "\n"
         }
         if !FileManager.default.fileExists(atPath: historyFile.path) {
-            try? "# Song Facts — historie\n".write(to: historyFile, atomically: true, encoding: .utf8)
+            try? "# Song Facts\n".write(to: historyFile, atomically: true, encoding: .utf8)
         }
         if let h = try? FileHandle(forWritingTo: historyFile) {
             h.seekToEndOfFile()
@@ -270,8 +273,12 @@ final class ClosureMenuItem: NSMenuItem {
 final class FactsViewController: NSViewController {
     let textView = NSTextView()
     let scroll = NSScrollView()
+    let refreshButton = NSButton(title: "", target: nil, action: nil)
+    let historyButton = NSButton(title: "", target: nil, action: nil)
+    let quitButton = NSButton(title: "", target: nil, action: nil)
     var onRefresh: (() -> Void)?
     var onHistory: (() -> Void)?
+    var onLanguageChanged: (() -> Void)?
 
     static let width: CGFloat = 400
     static let maxTextHeight: CGFloat = 520
@@ -291,10 +298,11 @@ final class FactsViewController: NSViewController {
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let refresh = NSButton(title: "Hledat znovu", target: self, action: #selector(refreshTapped))
-        let history = NSButton(title: "Historie", target: self, action: #selector(historyTapped))
-        let quit = NSButton(title: "Ukončit", target: NSApp, action: #selector(NSApplication.terminate(_:)))
-        let gear = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Nastavení")!,
+        let refresh = refreshButton, history = historyButton, quit = quitButton
+        refresh.target = self; refresh.action = #selector(refreshTapped)
+        history.target = self; history.action = #selector(historyTapped)
+        quit.target = NSApp; quit.action = #selector(NSApplication.terminate(_:))
+        let gear = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")!,
                             target: self, action: #selector(settingsTapped(_:)))
         for b in [refresh, history, quit, gear] { b.bezelStyle = .rounded; b.controlSize = .small }
         let spacer = NSView()
@@ -338,39 +346,42 @@ final class FactsViewController: NSViewController {
             i.state = on ? .on : .off
             m.addItem(i)
         }
-        header("Okýnko se otevře samo")
-        item("Vždy", Settings.autoOpen == .always) { Settings.autoOpen = .always }
-        item("Jen u nových písniček", Settings.autoOpen == .newOnly) { Settings.autoOpen = .newOnly }
-        item("Nikdy – jen po kliknutí", Settings.autoOpen == .never) { Settings.autoOpen = .never }
+        header(L("Okýnko se otevře samo", "Open popup automatically"))
+        item(L("Vždy", "Always"), Settings.autoOpen == .always) { Settings.autoOpen = .always }
+        item(L("Jen u nových písniček", "Only for new songs"), Settings.autoOpen == .newOnly) { Settings.autoOpen = .newOnly }
+        item(L("Nikdy – jen po kliknutí", "Never – only on click"), Settings.autoOpen == .never) { Settings.autoOpen = .never }
         m.addItem(.separator())
-        header("Samo se zavře po")
-        for (t, v) in [("15 s", 15), ("30 s", 30), ("60 s", 60), ("Nezavírat", 0)] {
+        header(L("Samo se zavře po", "Close automatically after"))
+        for (t, v) in [("15 s", 15), ("30 s", 30), ("60 s", 60), (L("Nezavírat", "Don't close"), 0)] {
             item(t, Settings.autoCloseSeconds == v) { Settings.autoCloseSeconds = v }
         }
         m.addItem(.separator())
-        header("Začít hledat, když skladba hraje")
+        header(L("Začít hledat, když skladba hraje", "Start searching after the song plays"))
         for (t, v) in [("5 s", 5), ("10 s", 10), ("30 s", 30), ("60 s", 60)] {
             item(t, Settings.debounceSeconds == v) { Settings.debounceSeconds = v }
         }
         m.addItem(.separator())
-        header("Délka textu")
-        item("Krátce", Settings.length == .short) { Settings.length = .short }
-        item("Normálně", Settings.length == .normal) { Settings.length = .normal }
-        item("Podrobně", Settings.length == .long) { Settings.length = .long }
+        header(L("Délka textu", "Text length"))
+        item(L("Krátce", "Short"), Settings.length == .short) { Settings.length = .short }
+        item(L("Normálně", "Normal"), Settings.length == .normal) { Settings.length = .normal }
+        item(L("Podrobně", "Detailed"), Settings.length == .long) { Settings.length = .long }
         m.addItem(.separator())
         header("Model")
-        item("Haiku – nejrychlejší", Settings.model == "haiku") { Settings.model = "haiku" }
-        item("Sonnet – vyvážený", Settings.model == "sonnet") { Settings.model = "sonnet" }
-        item("Opus – nejdůkladnější", Settings.model == "opus") { Settings.model = "opus" }
+        item(L("Haiku – nejrychlejší", "Haiku – fastest"), Settings.model == "haiku") { Settings.model = "haiku" }
+        item(L("Sonnet – vyvážený", "Sonnet – balanced"), Settings.model == "sonnet") { Settings.model = "sonnet" }
+        item(L("Opus – nejdůkladnější", "Opus – most thorough"), Settings.model == "opus") { Settings.model = "opus" }
         m.addItem(.separator())
-        header("Jazyk")
-        item("Čeština", Settings.language == "cs") { Settings.language = "cs" }
-        item("English", Settings.language == "en") { Settings.language = "en" }
+        header(L("Jazyk", "Language"))
+        item("Čeština", Settings.language == "cs") { [weak self] in Settings.language = "cs"; self?.onLanguageChanged?() }
+        item("English", Settings.language == "en") { [weak self] in Settings.language = "en"; self?.onLanguageChanged?() }
         m.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
     func render(_ state: State) {
         _ = view
+        refreshButton.title = L("Hledat znovu", "Search again")
+        historyButton.title = L("Historie", "History")
+        quitButton.title = L("Ukončit", "Quit")
         let s = NSMutableAttributedString()
         let bodyFont = NSFont.systemFont(ofSize: 13)
         let para = NSMutableParagraphStyle()
@@ -389,16 +400,16 @@ final class FactsViewController: NSViewController {
 
         switch state {
         case .idle:
-            s.append(NSAttributedString(string: "V Apple Music teď nic nehraje.", attributes: dim))
+            s.append(NSAttributedString(string: L("V Apple Music teď nic nehraje.", "Nothing is playing in Apple Music."), attributes: dim))
         case .waiting(let t):
             header(t)
-            s.append(NSAttributedString(string: "Za chvilku začnu hledat zajímavosti…", attributes: dim))
+            s.append(NSAttributedString(string: L("Za chvilku začnu hledat zajímavosti…", "I'll start looking for background info in a moment…"), attributes: dim))
         case .loading(let t):
             header(t)
-            s.append(NSAttributedString(string: "Hledám zajímavosti na webu… (obvykle 30–90 s)", attributes: dim))
+            s.append(NSAttributedString(string: L("Hledám zajímavosti na webu… (obvykle 30–90 s)", "Searching the web… (usually 30–90 s)"), attributes: dim))
         case .failed(let t, let msg):
             header(t)
-            s.append(NSAttributedString(string: "Nepodařilo se: \(msg)", attributes: dim))
+            s.append(NSAttributedString(string: L("Nepodařilo se: \(msg)", "Failed: \(msg)"), attributes: dim))
         case .loaded(let t, let f):
             header(t)
             for sec in f.sections {
@@ -408,7 +419,7 @@ final class FactsViewController: NSViewController {
                 s.append(NSAttributedString(string: sec.text + "\n", attributes: body))
             }
             if let r = f.recommendations, !r.isEmpty {
-                s.append(NSAttributedString(string: "Jestli se ti líbí:\n", attributes: bold))
+                s.append(NSAttributedString(string: L("Jestli se ti líbí:", "If you like it:") + "\n", attributes: bold))
                 s.append(NSAttributedString(string: r.map { "•  \($0)" }.joined(separator: "\n") + "\n", attributes: body))
             }
         }
@@ -445,6 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = vc
         vc.onRefresh = { [weak self] in self?.refresh() }
         vc.onHistory = { NSWorkspace.shared.open(historyFile) }
+        vc.onLanguageChanged = { [weak self] in self?.languageChanged() }
 
         statusItem.button?.target = self
         statusItem.button?.action = #selector(toggle)
@@ -535,6 +547,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 log("failed: \(e.localizedDescription)")
                 self.state = .failed(t, e.localizedDescription)
             }
+        }
+    }
+
+    /// Show the current song in the newly selected language (cache, or a new search).
+    func languageChanged() {
+        guard let t = current else { update(); return }
+        switch state {
+        case .loaded, .failed, .loading:
+            runner.cancel()
+            if let cached = Store.load(t) { state = .loaded(t, cached) } else { search(t) }
+        default:
+            update()
         }
     }
 
