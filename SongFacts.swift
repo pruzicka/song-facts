@@ -270,16 +270,28 @@ enum AppleCatalog {
     static var songCache: [String: SongInfo] = [:]
     static let country = (Locale.current.region?.identifier ?? "US").lowercased()
 
-    private static func search(_ term: String, entity: String, _ done: @escaping ([String: Any]?) -> Void) {
+    private static func searchAll(_ term: String, entity: String, limit: Int,
+                                  _ done: @escaping ([[String: Any]]) -> Void) {
         var c = URLComponents(string: "https://itunes.apple.com/search")!
         c.queryItems = [.init(name: "term", value: term), .init(name: "entity", value: entity),
-                        .init(name: "limit", value: "1"), .init(name: "country", value: country)]
+                        .init(name: "limit", value: String(limit)), .init(name: "country", value: country)]
         URLSession.shared.dataTask(with: c.url!) { data, _, _ in
-            let first = data
+            let all = data
                 .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                .flatMap { $0["results"] as? [[String: Any]] }?.first
-            DispatchQueue.main.async { done(first) }
+                .flatMap { $0["results"] as? [[String: Any]] } ?? []
+            DispatchQueue.main.async { done(all) }
         }.resume()
+    }
+
+    private static func search(_ term: String, entity: String, _ done: @escaping ([String: Any]?) -> Void) {
+        searchAll(term, entity: entity, limit: 1) { done($0.first) }
+    }
+
+    /// "Odi et Amo (Remastered)" / "Song - 2011 Remaster" → "odi et amo" / "song"
+    static func normalize(_ s: String) -> String {
+        s.replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
+            .components(separatedBy: " - ")[0]
+            .trimmingCharacters(in: .whitespaces).lowercased()
     }
 
     /// Open music.apple.com links in the Music app instead of the browser.
@@ -303,6 +315,34 @@ enum AppleCatalog {
             let info = SongInfo(url: url, artworkURL: art)
             songCache[t.key] = info
             done(info)
+        }
+    }
+
+    /// Next song on the current track's album (catalog playback has no scriptable playlist).
+    static func nextOnAlbum(_ t: Track, _ done: @escaping (Track?) -> Void) {
+        searchAll("\(t.artist) \(t.album)", entity: "album", limit: 10) { albums in
+            // Prefer the exact edition that is playing.
+            let album = albums.first { normalize($0["collectionName"] as? String ?? "") == normalize(t.album) } ?? albums.first
+            guard let id = album?["collectionId"] as? Int else { done(nil); return }
+            var c = URLComponents(string: "https://itunes.apple.com/lookup")!
+            c.queryItems = [.init(name: "id", value: String(id)), .init(name: "entity", value: "song"),
+                            .init(name: "country", value: country)]
+            URLSession.shared.dataTask(with: c.url!) { data, _, _ in
+                let songs = (data
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["results"] as? [[String: Any]] ?? [])
+                    .filter { ($0["wrapperType"] as? String) == "track" }
+                    .sorted { (($0["discNumber"] as? Int ?? 0), ($0["trackNumber"] as? Int ?? 0))
+                            < (($1["discNumber"] as? Int ?? 0), ($1["trackNumber"] as? Int ?? 0)) }
+                let names = songs.map { normalize($0["trackName"] as? String ?? "") }
+                var next: Track?
+                if let i = names.firstIndex(of: normalize(t.name)), i + 1 < songs.count {
+                    let s = songs[i + 1]
+                    next = Track(name: s["trackName"] as? String ?? "",
+                                 artist: s["artistName"] as? String ?? t.artist,
+                                 album: s["collectionName"] as? String ?? t.album)
+                }
+                DispatchQueue.main.async { done(next?.name.isEmpty == false ? next : nil) }
+            }.resume()
         }
     }
 
@@ -372,6 +412,17 @@ enum MusicScript {
         end tell
         return ""
         """)?.stringValue)
+    }
+
+    static func shuffleEnabled() -> Bool {
+        run("""
+        tell application "Music"
+            try
+                return shuffle enabled
+            end try
+        end tell
+        return false
+        """)?.booleanValue ?? false
     }
 
     static func currentArtwork() -> NSImage? {
@@ -505,7 +556,6 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
     private var state: State = .idle
 
     static let width: CGFloat = 400
-    static let maxTextHeight: CGFloat = 480
     static let artSize: CGFloat = 56
 
     private func iconButton(_ b: NSButton, _ symbol: String, _ tip: String, _ action: Selector) {
@@ -538,7 +588,7 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 10
-        header.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 2, right: 14)
+        header.edgeInsets = NSEdgeInsets(top: 20, left: 16, bottom: 4, right: 16)
 
         // Body text
         textView.isEditable = false
@@ -553,6 +603,8 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
         textView.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
         scroll.documentView = textView
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay   // scroller never steals text width
         scroll.drawsBackground = false
         scrollHeight = scroll.heightAnchor.constraint(equalToConstant: 100)
         scrollHeight.isActive = true
@@ -749,7 +801,10 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
             tc.containerSize = NSSize(width: Self.width - 28, height: .greatestFiniteMagnitude)
             lm.ensureLayout(for: tc)
             let h = lm.usedRect(for: tc).height + textView.textContainerInset.height * 2
-            scrollHeight.constant = min(max(h, 40), Self.maxTextHeight)
+            // Grow to fit the text; only scroll when it wouldn't fit on screen.
+            let screenH = (view.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
+            let maxH = max(200, screenH - 160)
+            scrollHeight.constant = min(max(ceil(h) + 4, 40), maxH)
         }
         view.layoutSubtreeIfNeeded()
         preferredContentSize = NSSize(width: Self.width, height: view.fittingSize.height)
@@ -974,21 +1029,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func prefetchNext() {
         guard Settings.prefetch, !prefetcher.isBusy else { return }
+        guard let cur = current else { return }
         DispatchQueue.global().async {
-            guard let next = MusicScript.nextTrack() else { return }
-            DispatchQueue.main.async {
-                guard Settings.prefetch, !self.prefetcher.isBusy, next != self.current,
-                      Store.load(next) == nil else { return }
-                log("prefetching: \(next.name) — \(next.artist)")
-                self.prefetcher.run(next) { [weak self] result in
-                    guard let self = self else { return }
-                    if self.current == next, case .loading(let t) = self.state, t == next, !self.runner.isBusy {
-                        self.deliver(next, result)   // it started playing while we were fetching
-                    } else if case .success(let f) = result {
-                        Store.save(next, f)
-                        self.prefetched.insert(next.key)
-                    }
+            if let next = MusicScript.nextTrack() {
+                DispatchQueue.main.async { self.startPrefetch(next) }
+            } else if !MusicScript.shuffleEnabled() {
+                AppleCatalog.nextOnAlbum(cur) { next in
+                    if let next = next, self.current == cur { self.startPrefetch(next) }
                 }
+            }
+        }
+    }
+
+    func startPrefetch(_ next: Track) {
+        guard Settings.prefetch, !prefetcher.isBusy, next != current else { return }
+        if Store.load(next) != nil { log("next already cached: \(next.name)"); return }
+        log("prefetching: \(next.name) — \(next.artist)")
+        prefetcher.run(next) { [weak self] result in
+            guard let self = self else { return }
+            if self.current == next, case .loading(let t) = self.state, t == next, !self.runner.isBusy {
+                self.deliver(next, result)   // it started playing while we were fetching
+            } else if case .success(let f) = result {
+                Store.save(next, f)
+                self.prefetched.insert(next.key)
             }
         }
     }
