@@ -115,6 +115,19 @@ enum Settings {
         get { d.object(forKey: "hotkey") as? Bool ?? true }
         set { d.set(newValue, forKey: "hotkey") }
     }
+    /// Carbon key code + Carbon modifier mask + display label of the global shortcut.
+    static var hotkeyCode: Int {
+        get { d.object(forKey: "hotkeyCode") as? Int ?? kVK_ANSI_M }
+        set { d.set(newValue, forKey: "hotkeyCode") }
+    }
+    static var hotkeyMods: Int {
+        get { d.object(forKey: "hotkeyMods") as? Int ?? (cmdKey | optionKey) }
+        set { d.set(newValue, forKey: "hotkeyMods") }
+    }
+    static var hotkeyLabel: String {
+        get { d.string(forKey: "hotkeyLabel") ?? "⌥⌘M" }
+        set { d.set(newValue, forKey: "hotkeyLabel") }
+    }
 }
 
 func log(_ s: String) {
@@ -499,13 +512,15 @@ enum Store {
     }
 }
 
-// MARK: - Global hotkey (⌥⌘M, Carbon — no Accessibility permission needed)
+// MARK: - Global hotkey (configurable, default ⌥⌘M; Carbon — no Accessibility permission needed)
 
 var hotKeyAction: (() -> Void)?
 private var hotKeyRef: EventHotKeyRef?
 private var hotKeyHandlerInstalled = false
 
-func setHotKey(enabled: Bool) {
+/// Registers the shortcut from Settings. Returns false if macOS refused it (e.g. taken by another app).
+@discardableResult
+func setHotKey(enabled: Bool) -> Bool {
     if !hotKeyHandlerInstalled {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
@@ -515,9 +530,86 @@ func setHotKey(enabled: Bool) {
         hotKeyHandlerInstalled = true
     }
     if let r = hotKeyRef { UnregisterEventHotKey(r); hotKeyRef = nil }
-    guard enabled else { return }
+    guard enabled else { return true }
     let id = EventHotKeyID(signature: OSType(0x53464B59), id: 1)   // 'SFKY'
-    RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
+    let status = RegisterEventHotKey(UInt32(Settings.hotkeyCode), UInt32(Settings.hotkeyMods), id,
+                                     GetApplicationEventTarget(), 0, &hotKeyRef)
+    return status == noErr
+}
+
+enum ShortcutRecorder {
+    static func carbonMods(_ f: NSEvent.ModifierFlags) -> Int {
+        var m = 0
+        if f.contains(.command) { m |= cmdKey }
+        if f.contains(.option) { m |= optionKey }
+        if f.contains(.control) { m |= controlKey }
+        if f.contains(.shift) { m |= shiftKey }
+        return m
+    }
+
+    static func label(_ e: NSEvent) -> String {
+        let f = e.modifierFlags
+        var s = ""
+        if f.contains(.control) { s += "⌃" }
+        if f.contains(.option) { s += "⌥" }
+        if f.contains(.shift) { s += "⇧" }
+        if f.contains(.command) { s += "⌘" }
+        let named: [Int: String] = [kVK_Space: "Space", kVK_Return: "↩", kVK_Tab: "⇥", kVK_Delete: "⌫",
+            kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
+            kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4", kVK_F5: "F5", kVK_F6: "F6",
+            kVK_F7: "F7", kVK_F8: "F8", kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12"]
+        let key = named[Int(e.keyCode)] ?? (e.charactersIgnoringModifiers ?? "?").uppercased()
+        return s + key
+    }
+
+    /// Modal dialog: press a new shortcut (needs ⌘, ⌥ or ⌃), Esc cancels. Returns true when changed.
+    static func run() -> Bool {
+        NSApp.activate(ignoringOtherApps: true)   // the user asked for it — focus is fine here
+        let alert = NSAlert()
+        alert.messageText = L("Stiskni novou zkratku", "Press the new shortcut")
+        alert.informativeText = L("Musí obsahovat ⌘, ⌥ nebo ⌃. Aktuální: ", "It must include ⌘, ⌥ or ⌃. Current: ")
+            + Settings.hotkeyLabel
+        alert.addButton(withTitle: L("Zrušit", "Cancel"))
+        alert.addButton(withTitle: L("Výchozí (⌥⌘M)", "Default (⌥⌘M)"))
+
+        let old = (Settings.hotkeyCode, Settings.hotkeyMods, Settings.hotkeyLabel)
+        setHotKey(enabled: false)   // don't trigger the old one while recording
+        var recorded = false
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            if e.keyCode == UInt16(kVK_Escape) { NSApp.stopModal(withCode: .alertFirstButtonReturn); return nil }
+            let mods = carbonMods(e.modifierFlags)
+            guard mods & (cmdKey | optionKey | controlKey) != 0 else { NSSound.beep(); return nil }
+            Settings.hotkeyCode = Int(e.keyCode)
+            Settings.hotkeyMods = mods
+            Settings.hotkeyLabel = label(e)
+            recorded = true
+            NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 1000))
+            return nil
+        }
+        let response = alert.runModal()
+        if let m = monitor { NSEvent.removeMonitor(m) }
+
+        if response == .alertSecondButtonReturn {
+            Settings.hotkeyCode = kVK_ANSI_M; Settings.hotkeyMods = cmdKey | optionKey; Settings.hotkeyLabel = "⌥⌘M"
+            recorded = true
+        }
+        if recorded {
+            Settings.hotkey = true
+            if !setHotKey(enabled: true) {
+                (Settings.hotkeyCode, Settings.hotkeyMods, Settings.hotkeyLabel) = old
+                setHotKey(enabled: true)
+                let fail = NSAlert()
+                fail.messageText = L("Tuhle zkratku nejde použít", "That shortcut can't be used")
+                fail.informativeText = L("Nejspíš ji už používá jiná aplikace. Zůstává ", "Another app probably uses it. Keeping ")
+                    + old.2
+                fail.runModal()
+                return false
+            }
+            return true
+        }
+        setHotKey(enabled: Settings.hotkey)   // cancelled: restore
+        return false
+    }
 }
 
 // MARK: - Popover content
@@ -732,8 +824,12 @@ final class FactsViewController: NSViewController, NSTextViewDelegate {
         item("English", Settings.language == "en") { [weak self] in Settings.language = "en"; self?.onLanguageChanged?() }
         m.addItem(.separator())
         item(L("Přednačítat další skladbu", "Prefetch next song"), Settings.prefetch) { Settings.prefetch.toggle() }
-        item(L("Zkratka ⌥⌘M", "Shortcut ⌥⌘M"), Settings.hotkey) { [weak self] in
+        item(L("Zkratka \(Settings.hotkeyLabel)", "Shortcut \(Settings.hotkeyLabel)"), Settings.hotkey) { [weak self] in
             Settings.hotkey.toggle(); self?.onHotkeyChanged?()
+        }
+        item(L("Změnit zkratku…", "Change shortcut…"), false) { [weak self] in
+            (self?.view.window as? FactsPanel)?.dismiss()   // the panel floats above dialogs
+            _ = ShortcutRecorder.run()
         }
         m.addItem(.separator())
         item(L("Smazat cache", "Clear cache"), false) { [weak self] in Store.clear(); self?.onCacheCleared?() }
