@@ -364,20 +364,36 @@ enum AppleCatalog {
     }
 
     /// Album first, then song; falls back to a Music search page.
+    /// Opens a recommendation ("Artist – Album or Track") in Music. A result is only accepted
+    /// when its artist matches — "Eminem – Houdini" must not open Dua Lipa's "Houdini".
     static func open(_ title: String) {
-        // "Englabörn & Variations (Deutsche Grammophon, 2018)" → "Englabörn & Variations"
-        let term = title.replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: " – ", with: " ")
-        search(term, entity: "album") { album in
-            if let s = album?["collectionViewUrl"] as? String, let u = URL(string: s) {
-                NSWorkspace.shared.open(musicApp(u)); return
-            }
-            search(term, entity: "song") { song in
-                if let s = song?["trackViewUrl"] as? String, let u = URL(string: s) {
-                    NSWorkspace.shared.open(musicApp(u))
-                } else {
-                    NSWorkspace.shared.open(searchURL(term))
-                }
+        let clean = title.replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
+        let parts = clean.components(separatedBy: " – ")
+        let artist = parts.count >= 2 ? parts[0].trimmingCharacters(in: .whitespaces) : ""
+        let work = parts.count >= 2 ? parts[1...].joined(separator: " – ").trimmingCharacters(in: .whitespaces) : clean
+        let term = artist.isEmpty ? work : "\(artist) \(work)"
+
+        func fold(_ s: String) -> String { s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
+        func artistOK(_ r: [String: Any]) -> Bool {
+            guard !artist.isEmpty else { return true }
+            let a = fold(r["artistName"] as? String ?? ""), want = fold(artist)
+            return a.contains(want) || want.contains(a)
+        }
+        func nameOK(_ r: [String: Any], _ key: String) -> Bool {
+            let n = fold(normalize(r[key] as? String ?? "")), w = fold(normalize(work))
+            return n == w || n.hasPrefix(w) || w.hasPrefix(n)
+        }
+        func pick(_ rs: [[String: Any]], _ nameKey: String, _ urlKey: String) -> URL? {
+            let ok = rs.filter(artistOK)
+            let best = ok.first { nameOK($0, nameKey) }
+            return (best?[urlKey] as? String).flatMap(URL.init(string:))
+        }
+
+        searchAll(term, entity: "album", limit: 15) { albums in
+            if let u = pick(albums, "collectionName", "collectionViewUrl") { NSWorkspace.shared.open(musicApp(u)); return }
+            searchAll(term, entity: "song", limit: 15) { songs in
+                if let u = pick(songs, "trackName", "trackViewUrl") { NSWorkspace.shared.open(musicApp(u)); return }
+                NSWorkspace.shared.open(searchURL(term))   // let Music's own search decide
             }
         }
     }
