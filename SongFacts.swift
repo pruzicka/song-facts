@@ -2,6 +2,7 @@
 // Build: ./build.sh
 
 import AppKit
+import Carbon
 import CryptoKit
 
 // MARK: - Model
@@ -17,13 +18,39 @@ struct Track: Equatable {
     }
 }
 
+struct Recommendation: Codable {
+    let title: String   // "Artist – Album/Track", used as Apple Music search term
+    let why: String?
+
+    init(title: String, why: String?) { self.title = title; self.why = why }
+
+    /// Accepts the new object form and the old plain-string form ("Title – why").
+    init(from decoder: Decoder) throws {
+        if let s = try? decoder.singleValueContainer().decode(String.self) {
+            let parts = s.components(separatedBy: " – ")
+            switch parts.count {
+            case 1: title = s; why = nil
+            case 2: title = parts[0]; why = parts[1]                       // "Album – why"
+            default: title = parts[0...1].joined(separator: " – ")          // "Artist – Album – why"
+                     why = parts[2...].joined(separator: " – ")
+            }
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decode(String.self, forKey: .title)
+        why = try c.decodeIfPresent(String.self, forKey: .why)
+    }
+
+    var line: String { why.map { "\(title) – \($0)" } ?? title }
+}
+
 struct Facts: Codable {
     struct Section: Codable {
         let heading: String?
         let text: String
     }
     let sections: [Section]
-    let recommendations: [String]?
+    let recommendations: [Recommendation]?
 }
 
 enum State {
@@ -32,6 +59,13 @@ enum State {
     case loading(Track)
     case loaded(Track, Facts)
     case failed(Track, String)
+
+    var track: Track? {
+        switch self {
+        case .idle: return nil
+        case .waiting(let t), .loading(let t), .loaded(let t, _), .failed(let t, _): return t
+        }
+    }
 }
 
 // MARK: - Paths & config
@@ -72,6 +106,14 @@ enum Settings {
     static var language: String {   // "cs" | "en"
         get { d.string(forKey: "language") ?? "cs" }
         set { d.set(newValue, forKey: "language") }
+    }
+    static var prefetch: Bool {
+        get { d.object(forKey: "prefetch") as? Bool ?? true }
+        set { d.set(newValue, forKey: "prefetch") }
+    }
+    static var hotkey: Bool {
+        get { d.object(forKey: "hotkey") as? Bool ?? true }
+        set { d.set(newValue, forKey: "hotkey") }
     }
 }
 
@@ -116,21 +158,20 @@ func buildPrompt(_ t: Track) -> String {
 
     Ukázka tónu a stylu (jiná skladba):
     \"\"\"
-    Good Night, Day je úvodní skladba alba Orphée od Jóhanna Jóhannssona (Deutsche Grammophon, 2016) – \
+    Good Night, Day je skladba z alba Orphée od Jóhanna Jóhannssona (Deutsche Grammophon, 2016) – \
     jeho autorské album, ne soundtrack. Inspirací byl mýtus o Orfeově cestě do podsvětí a Ovidiovy Proměny. \
     Na violoncello na něm hraje Hildur Guðnadóttir – ta později složila hudbu k Černobylu a získala Oscara za Jokera.
 
     Proč si to spojuješ s Arrivalem: Jóhannsson složil hudbu k Arrival (2016) – stejný rok jako Orphée, \
     velmi podobný zvuk, smyčce, melancholie. Ale nejslavnější skladba z Arrivalu (ta na začátku a konci filmu) \
     není od něj – je to On the Nature of Daylight od Maxe Richtera. Má velmi podobnou atmosféru, takže se to snadno splete.
-
-    Jestli se ti líbí, z Jóhannssona doporučuju i The Theory of Everything, Sicario a album Englabörn.
     \"\"\"
 
     Odpověz POUZE validním JSON objektem, bez dalšího textu a bez ``` bloků, v tomto tvaru:
     {"sections": [{"heading": null nebo krátký nadpis končící dvojtečkou, "text": "odstavec"}], \
-    "recommendations": ["dílo – krátké proč", ...]}
+    "recommendations": [{"title": "Interpret – Název alba nebo skladby", "why": "krátce proč (rok, nálada…)"}]}
     První sekce má heading null. Doporučení dej jen do pole recommendations, ne do sekcí.
+    "title" doporučení musí obsahovat jen interpreta a přesný název díla (podle něj se hledá v Apple Music).
     """
 }
 
@@ -138,6 +179,9 @@ func buildPrompt(_ t: Track) -> String {
 
 final class ClaudeRunner {
     private var process: Process?
+    private(set) var track: Track?
+
+    var isBusy: Bool { process?.isRunning ?? false }
 
     func cancel() {
         if let p = process, p.isRunning {
@@ -145,10 +189,12 @@ final class ClaudeRunner {
             p.terminate()
         }
         process = nil
+        track = nil
     }
 
     func run(_ track: Track, completion: @escaping (Result<Facts, Error>) -> Void) {
         cancel()
+        self.track = track
         let p = Process()
         p.executableURL = URL(fileURLWithPath: claudePath)
         p.arguments = [
@@ -191,6 +237,7 @@ final class ClaudeRunner {
                 // Ignore results from a process that was cancelled/replaced.
                 guard self.process === p else { return }
                 self.process = nil
+                self.track = nil
                 completion(result)
             }
         }
@@ -216,6 +263,130 @@ final class ClaudeRunner {
     }
 }
 
+// MARK: - Apple Music catalog (iTunes Search API, no key needed)
+
+enum AppleCatalog {
+    struct SongInfo { let url: URL?; let artworkURL: URL? }
+    static var songCache: [String: SongInfo] = [:]
+    static let country = (Locale.current.region?.identifier ?? "US").lowercased()
+
+    private static func search(_ term: String, entity: String, _ done: @escaping ([String: Any]?) -> Void) {
+        var c = URLComponents(string: "https://itunes.apple.com/search")!
+        c.queryItems = [.init(name: "term", value: term), .init(name: "entity", value: entity),
+                        .init(name: "limit", value: "1"), .init(name: "country", value: country)]
+        URLSession.shared.dataTask(with: c.url!) { data, _, _ in
+            let first = data
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                .flatMap { $0["results"] as? [[String: Any]] }?.first
+            DispatchQueue.main.async { done(first) }
+        }.resume()
+    }
+
+    /// Open music.apple.com links in the Music app instead of the browser.
+    static func musicApp(_ url: URL) -> URL {
+        URL(string: url.absoluteString.replacingOccurrences(of: "https://", with: "music://")) ?? url
+    }
+
+    static func searchURL(_ term: String) -> URL {
+        var c = URLComponents(string: "music://music.apple.com/search")!
+        c.queryItems = [.init(name: "term", value: term)]
+        return c.url!
+    }
+
+    static func lookupSong(_ t: Track, _ done: @escaping (SongInfo) -> Void) {
+        if let hit = songCache[t.key] { done(hit); return }
+        search("\(t.artist) \(t.name)", entity: "song") { r in
+            let url = (r?["trackViewUrl"] as? String).flatMap(URL.init(string:))
+            let art = (r?["artworkUrl100"] as? String)
+                .map { $0.replacingOccurrences(of: "100x100bb", with: "600x600bb") }
+                .flatMap(URL.init(string:))
+            let info = SongInfo(url: url, artworkURL: art)
+            songCache[t.key] = info
+            done(info)
+        }
+    }
+
+    /// Album first, then song; falls back to a Music search page.
+    static func open(_ title: String) {
+        // "Englabörn & Variations (Deutsche Grammophon, 2018)" → "Englabörn & Variations"
+        let term = title.replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: " – ", with: " ")
+        search(term, entity: "album") { album in
+            if let s = album?["collectionViewUrl"] as? String, let u = URL(string: s) {
+                NSWorkspace.shared.open(musicApp(u)); return
+            }
+            search(term, entity: "song") { song in
+                if let s = song?["trackViewUrl"] as? String, let u = URL(string: s) {
+                    NSWorkspace.shared.open(musicApp(u))
+                } else {
+                    NSWorkspace.shared.open(searchURL(term))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Apple Music scripting
+
+enum MusicScript {
+    static var isRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
+    }
+
+    static func run(_ src: String) -> NSAppleEventDescriptor? {
+        guard isRunning else { return nil }
+        var err: NSDictionary?
+        return NSAppleScript(source: src)?.executeAndReturnError(&err)
+    }
+
+    static func parseTrack(_ s: String?) -> Track? {
+        let p = (s ?? "").components(separatedBy: "\n")
+        guard p.count == 3, !p[0].isEmpty, !p[1].isEmpty else { return nil }
+        return Track(name: p[0], artist: p[1], album: p[2])
+    }
+
+    static func currentTrack() -> Track? {
+        parseTrack(run("""
+        tell application "Music"
+            if player state is playing then
+                return (name of current track) & "\\n" & (artist of current track) & "\\n" & (album of current track)
+            end if
+        end tell
+        return ""
+        """)?.stringValue)
+    }
+
+    /// Next track in the current playlist/album; nil when shuffling or at the end.
+    static func nextTrack() -> Track? {
+        parseTrack(run("""
+        tell application "Music"
+            try
+                if shuffle enabled then return ""
+                set pl to current playlist
+                set i to index of current track
+                if i < (count of tracks of pl) then
+                    set t to track (i + 1) of pl
+                    return (name of t) & "\\n" & (artist of t) & "\\n" & (album of t)
+                end if
+            end try
+        end tell
+        return ""
+        """)?.stringValue)
+    }
+
+    static func currentArtwork() -> NSImage? {
+        guard let d = run("""
+        tell application "Music"
+            try
+                return raw data of artwork 1 of current track
+            end try
+        end tell
+        return ""
+        """)?.data, d.count > 100 else { return nil }
+        return NSImage(data: d)
+    }
+}
+
 // MARK: - Cache & history
 
 enum Store {
@@ -224,15 +395,35 @@ enum Store {
         let suffix = Settings.language == "cs" ? "" : "-\(Settings.language)"
         return cacheDir.appendingPathComponent("\(t.key)\(suffix).json")
     }
+
     static func load(_ t: Track) -> Facts? {
-        let url = file(t)
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? Data(contentsOf: file(t)) else { return nil }
         return try? JSONDecoder().decode(Facts.self, from: data)
     }
 
     static func save(_ t: Track, _ f: Facts) {
-        let url = file(t)
-        if let data = try? JSONEncoder().encode(f) { try? data.write(to: url) }
+        if let data = try? JSONEncoder().encode(f) { try? data.write(to: file(t)) }
+    }
+
+    static func clear() {
+        let fm = FileManager.default
+        for f in (try? fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil)) ?? []
+        where f.pathExtension == "json" {
+            try? fm.removeItem(at: f)
+        }
+    }
+
+    static func plainText(_ t: Track, _ f: Facts, url: URL?) -> String {
+        var s = "\(t.name) — \(t.artist)\(t.album.isEmpty ? "" : " (\(t.album))")\n\n"
+        for sec in f.sections {
+            if let h = sec.heading, !h.isEmpty { s += h + " " }
+            s += sec.text + "\n\n"
+        }
+        if let r = f.recommendations, !r.isEmpty {
+            s += L("Jestli se ti líbí:", "If you like it:") + "\n" + r.map { "• \($0.line)" }.joined(separator: "\n") + "\n"
+        }
+        if let url = url { s += "\n\(url.absoluteString)\n" }
+        return s
     }
 
     static func appendHistory(_ t: Track, _ f: Facts) {
@@ -244,7 +435,7 @@ enum Store {
             md += s.text + "\n\n"
         }
         if let r = f.recommendations, !r.isEmpty {
-            md += "**\(L("Jestli se ti líbí:", "If you like it:"))**\n" + r.map { "- \($0)" }.joined(separator: "\n") + "\n"
+            md += "**\(L("Jestli se ti líbí:", "If you like it:"))**\n" + r.map { "- \($0.line)" }.joined(separator: "\n") + "\n"
         }
         if !FileManager.default.fileExists(atPath: historyFile.path) {
             try? "# Song Facts\n".write(to: historyFile, atomically: true, encoding: .utf8)
@@ -255,6 +446,27 @@ enum Store {
             try? h.close()
         }
     }
+}
+
+// MARK: - Global hotkey (⌥⌘M, Carbon — no Accessibility permission needed)
+
+var hotKeyAction: (() -> Void)?
+private var hotKeyRef: EventHotKeyRef?
+private var hotKeyHandlerInstalled = false
+
+func setHotKey(enabled: Bool) {
+    if !hotKeyHandlerInstalled {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+            DispatchQueue.main.async { hotKeyAction?() }
+            return noErr
+        }, 1, &spec, nil, nil)
+        hotKeyHandlerInstalled = true
+    }
+    if let r = hotKeyRef { UnregisterEventHotKey(r); hotKeyRef = nil }
+    guard enabled else { return }
+    let id = EventHotKeyID(signature: OSType(0x53464B59), id: 1)   // 'SFKY'
+    RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
 }
 
 // MARK: - Popover content
@@ -270,73 +482,152 @@ final class ClosureMenuItem: NSMenuItem {
     @objc func fire() { handler() }
 }
 
-final class FactsViewController: NSViewController {
+final class FactsViewController: NSViewController, NSTextViewDelegate {
     let textView = NSTextView()
     let scroll = NSScrollView()
+    let artworkView = NSImageView()
+    let titleLabel = NSTextField(wrappingLabelWithString: "")
+    let subtitleLabel = NSTextField(wrappingLabelWithString: "")
+    let header = NSStackView()
     let refreshButton = NSButton(title: "", target: nil, action: nil)
     let historyButton = NSButton(title: "", target: nil, action: nil)
-    let quitButton = NSButton(title: "", target: nil, action: nil)
+    let copyButton = NSButton()
+    let shareButton = NSButton()
+    let gearButton = NSButton()
+    var scrollHeight: NSLayoutConstraint!
+
     var onRefresh: (() -> Void)?
-    var onHistory: (() -> Void)?
     var onLanguageChanged: (() -> Void)?
+    var onHotkeyChanged: (() -> Void)?
+    var onCacheCleared: (() -> Void)?
+    var songURL: (() -> URL?)?
+
+    private var state: State = .idle
 
     static let width: CGFloat = 400
-    static let maxTextHeight: CGFloat = 520
+    static let maxTextHeight: CGFloat = 480
+    static let artSize: CGFloat = 56
+
+    private func iconButton(_ b: NSButton, _ symbol: String, _ tip: String, _ action: Selector) {
+        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        b.imagePosition = .imageOnly
+        b.toolTip = tip
+        b.target = self
+        b.action = action
+    }
 
     override func loadView() {
+        // Header: artwork + title/subtitle
+        artworkView.wantsLayer = true
+        artworkView.layer?.cornerRadius = 6
+        artworkView.layer?.masksToBounds = true
+        artworkView.imageScaling = .scaleProportionallyUpOrDown
+        artworkView.translatesAutoresizingMaskIntoConstraints = false
+        artworkView.widthAnchor.constraint(equalToConstant: Self.artSize).isActive = true
+        artworkView.heightAnchor.constraint(equalToConstant: Self.artSize).isActive = true
+        titleLabel.font = .boldSystemFont(ofSize: 14)
+        titleLabel.maximumNumberOfLines = 2
+        subtitleLabel.font = .systemFont(ofSize: 12)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.maximumNumberOfLines = 2
+        let labels = NSStackView(views: [titleLabel, subtitleLabel])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 2
+        header.setViews([artworkView, labels], in: .leading)
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 10
+        header.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 2, right: 14)
+
+        // Body text
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = false
-        textView.textContainerInset = NSSize(width: 14, height: 12)
+        textView.delegate = self
+        textView.textContainerInset = NSSize(width: 14, height: 10)
         textView.isVerticallyResizable = true
         textView.textContainer?.widthTracksTextView = true
         textView.frame = NSRect(x: 0, y: 0, width: Self.width, height: 100)
         textView.autoresizingMask = [.width]
-
+        textView.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
         scroll.documentView = textView
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scrollHeight = scroll.heightAnchor.constraint(equalToConstant: 100)
+        scrollHeight.isActive = true
 
-        let refresh = refreshButton, history = historyButton, quit = quitButton
-        refresh.target = self; refresh.action = #selector(refreshTapped)
-        history.target = self; history.action = #selector(historyTapped)
-        quit.target = NSApp; quit.action = #selector(NSApplication.terminate(_:))
-        let gear = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")!,
-                            target: self, action: #selector(settingsTapped(_:)))
-        for b in [refresh, history, quit, gear] { b.bezelStyle = .rounded; b.controlSize = .small }
+        // Bottom bar
+        refreshButton.target = self; refreshButton.action = #selector(refreshTapped)
+        historyButton.target = self; historyButton.action = #selector(historyTapped)
+        iconButton(copyButton, "doc.on.doc", "Copy", #selector(copyTapped))
+        iconButton(shareButton, "square.and.arrow.up", "Share", #selector(shareTapped(_:)))
+        iconButton(gearButton, "gearshape", "Settings", #selector(settingsTapped(_:)))
+        for b in [refreshButton, historyButton, copyButton, shareButton, gearButton] {
+            b.bezelStyle = .rounded; b.controlSize = .small
+        }
         let spacer = NSView()
-        let bar = NSStackView(views: [refresh, history, spacer, gear, quit])
-        bar.orientation = .horizontal
-        bar.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 10, right: 12)
-        bar.translatesAutoresizingMaskIntoConstraints = false
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let bar = NSStackView(views: [refreshButton, historyButton, spacer, copyButton, shareButton, gearButton])
+        bar.orientation = .horizontal
+        bar.spacing = 6
+        bar.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 10, right: 12)
 
         let sep = NSBox()
         sep.boxType = .separator
-        sep.translatesAutoresizingMaskIntoConstraints = false
 
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 200))
-        root.addSubview(scroll)
-        root.addSubview(sep)
-        root.addSubview(bar)
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: root.topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            sep.topAnchor.constraint(equalTo: scroll.bottomAnchor),
-            sep.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            sep.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            bar.topAnchor.constraint(equalTo: sep.bottomAnchor),
-            bar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            bar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            bar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-        ])
+        let root = NSStackView(views: [header, scroll, sep, bar])
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 0
+        root.frame = NSRect(x: 0, y: 0, width: Self.width, height: 200)
+        for v in [header, scroll, bar] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            v.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+        }
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        sep.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24).isActive = true
+        root.setCustomSpacing(0, after: scroll)
         view = root
+        view.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
     }
 
+    // MARK: Actions
+
     @objc func refreshTapped() { onRefresh?() }
-    @objc func historyTapped() { onHistory?() }
+    @objc func historyTapped() { NSWorkspace.shared.open(historyFile) }
+
+    private var plainText: String? {
+        guard case .loaded(let t, let f) = state else { return nil }
+        return Store.plainText(t, f, url: songURL?())
+    }
+
+    @objc func copyTapped() {
+        guard let text = plainText else { NSSound.beep(); return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy")
+        }
+    }
+
+    @objc func shareTapped(_ sender: NSButton) {
+        var items: [Any] = []
+        if let text = plainText { items.append(text) }
+        else if let t = state.track { items.append("\(t.name) — \(t.artist)") }
+        if let url = songURL?() { items.append(url) }
+        guard !items.isEmpty else { NSSound.beep(); return }
+        NSSharingServicePicker(items: items).show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+    }
+
+    func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+        guard let url = link as? URL, url.scheme == "songfacts",
+              case .loaded(_, let f) = state, let recs = f.recommendations,
+              let i = Int(url.lastPathComponent), recs.indices.contains(i) else { return false }
+        AppleCatalog.open(recs[i].title)
+        return true
+    }
 
     @objc func settingsTapped(_ sender: NSButton) {
         let m = NSMenu()
@@ -374,66 +665,166 @@ final class FactsViewController: NSViewController {
         header(L("Jazyk", "Language"))
         item("Čeština", Settings.language == "cs") { [weak self] in Settings.language = "cs"; self?.onLanguageChanged?() }
         item("English", Settings.language == "en") { [weak self] in Settings.language = "en"; self?.onLanguageChanged?() }
+        m.addItem(.separator())
+        item(L("Přednačítat další skladbu", "Prefetch next song"), Settings.prefetch) { Settings.prefetch.toggle() }
+        item(L("Zkratka ⌥⌘M", "Shortcut ⌥⌘M"), Settings.hotkey) { [weak self] in
+            Settings.hotkey.toggle(); self?.onHotkeyChanged?()
+        }
+        m.addItem(.separator())
+        item(L("Smazat cache", "Clear cache"), false) { [weak self] in Store.clear(); self?.onCacheCleared?() }
+        item(L("Ukončit SongFacts", "Quit SongFacts"), false) { NSApp.terminate(nil) }
         m.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
-    func render(_ state: State) {
+    // MARK: Rendering
+
+    func render(_ state: State, artwork: NSImage?) {
         _ = view
+        self.state = state
         refreshButton.title = L("Hledat znovu", "Search again")
         historyButton.title = L("Historie", "History")
-        quitButton.title = L("Ukončit", "Quit")
+        copyButton.toolTip = L("Kopírovat text", "Copy text")
+        shareButton.toolTip = L("Sdílet", "Share")
+        gearButton.toolTip = L("Nastavení", "Settings")
+
+        // Header
+        if let t = state.track {
+            header.isHidden = false
+            titleLabel.stringValue = t.name
+            subtitleLabel.stringValue = t.album.isEmpty ? t.artist : "\(t.artist) · \(t.album)"
+            artworkView.image = artwork ?? NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)
+            artworkView.contentTintColor = .tertiaryLabelColor
+        } else {
+            header.isHidden = true
+        }
+
+        // Body
         let s = NSMutableAttributedString()
-        let bodyFont = NSFont.systemFont(ofSize: 13)
         let para = NSMutableParagraphStyle()
         para.paragraphSpacing = 8
         para.lineSpacing = 1.5
-        let body: [NSAttributedString.Key: Any] = [.font: bodyFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: para]
+        let body: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor, .paragraphStyle: para]
         let bold: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 13), .foregroundColor: NSColor.labelColor, .paragraphStyle: para]
         let dim: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: para]
-
-        func header(_ t: Track) {
-            s.append(NSAttributedString(string: "\(t.name) — \(t.artist)\n",
-                attributes: [.font: NSFont.boldSystemFont(ofSize: 15), .foregroundColor: NSColor.labelColor]))
-            if !t.album.isEmpty { s.append(NSAttributedString(string: "\(t.album)\n", attributes: dim)) }
-            s.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 4)]))
-        }
+        let recPara = NSMutableParagraphStyle()
+        recPara.paragraphSpacing = 4
+        recPara.headIndent = 14
 
         switch state {
         case .idle:
             s.append(NSAttributedString(string: L("V Apple Music teď nic nehraje.", "Nothing is playing in Apple Music."), attributes: dim))
-        case .waiting(let t):
-            header(t)
+        case .waiting:
             s.append(NSAttributedString(string: L("Za chvilku začnu hledat zajímavosti…", "I'll start looking for background info in a moment…"), attributes: dim))
-        case .loading(let t):
-            header(t)
+        case .loading:
             s.append(NSAttributedString(string: L("Hledám zajímavosti na webu… (obvykle 30–90 s)", "Searching the web… (usually 30–90 s)"), attributes: dim))
-        case .failed(let t, let msg):
-            header(t)
+        case .failed(_, let msg):
             s.append(NSAttributedString(string: L("Nepodařilo se: \(msg)", "Failed: \(msg)"), attributes: dim))
-        case .loaded(let t, let f):
-            header(t)
+        case .loaded(_, let f):
             for sec in f.sections {
                 if let h = sec.heading, !h.isEmpty {
                     s.append(NSAttributedString(string: h + "\n", attributes: bold))
                 }
                 s.append(NSAttributedString(string: sec.text + "\n", attributes: body))
             }
-            if let r = f.recommendations, !r.isEmpty {
+            if let recs = f.recommendations, !recs.isEmpty {
                 s.append(NSAttributedString(string: L("Jestli se ti líbí:", "If you like it:") + "\n", attributes: bold))
-                s.append(NSAttributedString(string: r.map { "•  \($0)" }.joined(separator: "\n") + "\n", attributes: body))
+                for (i, r) in recs.enumerated() {
+                    s.append(NSAttributedString(string: "•  ", attributes: [.font: NSFont.systemFont(ofSize: 13), .paragraphStyle: recPara]))
+                    s.append(NSAttributedString(string: r.title, attributes: [
+                        .font: NSFont.systemFont(ofSize: 13, weight: .medium), .paragraphStyle: recPara,
+                        .link: URL(string: "songfacts://rec/\(i)")!,
+                        .toolTip: L("Otevřít v Apple Music", "Open in Apple Music")]))
+                    if let why = r.why, !why.isEmpty {
+                        s.append(NSAttributedString(string: " – \(why)", attributes: [
+                            .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: recPara]))
+                    }
+                    s.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: recPara]))
+                }
             }
         }
         textView.textStorage?.setAttributedString(s)
 
-        // Size popover to content, capped.
+        // Size to content, capped.
         if let lm = textView.layoutManager, let tc = textView.textContainer {
             tc.containerSize = NSSize(width: Self.width - 28, height: .greatestFiniteMagnitude)
             lm.ensureLayout(for: tc)
             let h = lm.usedRect(for: tc).height + textView.textContainerInset.height * 2
-            let textH = min(max(h, 60), Self.maxTextHeight)
-            preferredContentSize = NSSize(width: Self.width, height: textH + 46)
+            scrollHeight.constant = min(max(h, 40), Self.maxTextHeight)
         }
+        view.layoutSubtreeIfNeeded()
+        preferredContentSize = NSSize(width: Self.width, height: view.fittingSize.height)
         textView.scroll(.zero)
+    }
+}
+
+// MARK: - Non-activating panel (shows without stealing focus from the frontmost app)
+
+final class FactsPanel: NSPanel {
+    private var outsideClickMonitor: Any?
+
+    init(content: NSView) {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 400, height: 200),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isFloatingPanel = true
+        level = .popUpMenu
+        hidesOnDeactivate = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = true
+
+        let bg = NSVisualEffectView()
+        bg.material = .popover
+        bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 10
+        bg.layer?.masksToBounds = true
+        contentView = bg
+        content.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: bg.topAnchor),
+            content.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+        ])
+    }
+
+    // Can take clicks/keys when the user interacts, but never activates the app.
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    var isShown: Bool { isVisible }
+
+    /// Place under the status item button, keeping the top edge fixed.
+    func place(size: NSSize, below button: NSStatusBarButton) {
+        guard let bw = button.window else { return }
+        let b = bw.convertToScreen(button.convert(button.bounds, to: nil))
+        let screen = (bw.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        var x = b.midX - size.width / 2
+        x = min(max(x, screen.minX + 6), screen.maxX - size.width - 6)
+        let y = b.minY - 6 - size.height
+        setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+    }
+
+    func resize(to size: NSSize) {
+        let top = frame.maxY
+        setFrame(NSRect(x: frame.minX, y: top - size.height, width: size.width, height: size.height), display: true)
+    }
+
+    func present() {
+        orderFrontRegardless()   // visible, but not key: focus stays where it was
+        if outsideClickMonitor == nil {
+            // Clicks in other apps close the panel (mouse monitors need no permission).
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                self?.dismiss()
+            }
+        }
+    }
+
+    func dismiss() {
+        orderOut(nil)
+        if let m = outsideClickMonitor { NSEvent.removeMonitor(m); outsideClickMonitor = nil }
     }
 }
 
@@ -441,53 +832,45 @@ final class FactsViewController: NSViewController {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    let popover = NSPopover()
+    lazy var panel = FactsPanel(content: vc.view)
     let vc = FactsViewController()
     let runner = ClaudeRunner()
+    let prefetcher = ClaudeRunner()
     var current: Track?
     var debounce: Timer?
     var autoCloseTimer: Timer?
+    var artwork: [String: NSImage] = [:]
+    /// Songs fetched ahead of time; written to history once they actually play.
+    var prefetched: Set<String> = []
     var state: State = .idle { didSet { update() } }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
-        popover.behavior = .transient
-        popover.contentViewController = vc
+        _ = panel
         vc.onRefresh = { [weak self] in self?.refresh() }
-        vc.onHistory = { NSWorkspace.shared.open(historyFile) }
         vc.onLanguageChanged = { [weak self] in self?.languageChanged() }
+        vc.onHotkeyChanged = { setHotKey(enabled: Settings.hotkey) }
+        vc.onCacheCleared = { [weak self] in self?.prefetched.removeAll() }
+        vc.songURL = { [weak self] in
+            guard let t = self?.current else { return nil }
+            return AppleCatalog.songCache[t.key]?.url
+        }
 
         statusItem.button?.target = self
         statusItem.button?.action = #selector(toggle)
+        hotKeyAction = { [weak self] in self?.toggle() }
+        setHotKey(enabled: Settings.hotkey)
         update()
 
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(playerInfo(_:)),
             name: NSNotification.Name("com.apple.Music.playerInfo"), object: nil)
 
-        readInitialTrack()
-    }
-
-    /// Music only notifies on changes, so ask once at launch (needs Automation permission).
-    func readInitialTrack() {
-        guard NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").first != nil else { return }
-        let src = """
-        tell application "Music"
-            if player state is playing then
-                return (name of current track) & "\\n" & (artist of current track) & "\\n" & (album of current track)
-            end if
-        end tell
-        return ""
-        """
+        // Music only notifies on changes, so ask once at launch (needs Automation permission).
         DispatchQueue.global().async {
-            var err: NSDictionary?
-            let out = NSAppleScript(source: src)?.executeAndReturnError(&err).stringValue ?? ""
-            let parts = out.components(separatedBy: "\n")
-            guard parts.count == 3 else { return }
-            DispatchQueue.main.async {
-                if self.current == nil { self.trackChanged(Track(name: parts[0], artist: parts[1], album: parts[2])) }
-            }
+            guard let t = MusicScript.currentTrack() else { return }
+            DispatchQueue.main.async { if self.current == nil { self.trackChanged(t) } }
         }
     }
 
@@ -515,13 +898,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         current = t
         debounce?.invalidate()
         runner.cancel()
+        loadArtwork(t)
+        AppleCatalog.lookupSong(t) { _ in }   // share link (+ artwork fallback)
+
         if let cached = Store.load(t) {
+            let wasPrefetched = prefetched.remove(t.key) != nil
+            if wasPrefetched { Store.appendHistory(t, cached) }
             state = .loaded(t, cached)
-            if Settings.autoOpen == .always { autoShow() }
+            if Settings.autoOpen == .always || (wasPrefetched && Settings.autoOpen == .newOnly) { autoShow() }
+            prefetchNext()
+        } else if prefetcher.track == t {
+            state = .loading(t)   // result arrives via prefetch completion
         } else {
             state = .waiting(t)
             scheduleSearch(t)
         }
+    }
+
+    func loadArtwork(_ t: Track) {
+        guard artwork[t.key] == nil else { return }
+        DispatchQueue.global().async {
+            let img = MusicScript.currentArtwork()
+            DispatchQueue.main.async {
+                if let img = img {
+                    self.setArtwork(img, for: t)
+                } else {
+                    AppleCatalog.lookupSong(t) { info in
+                        guard let u = info.artworkURL else { return }
+                        URLSession.shared.dataTask(with: u) { d, _, _ in
+                            guard let d = d, let img = NSImage(data: d) else { return }
+                            DispatchQueue.main.async { self.setArtwork(img, for: t) }
+                        }.resume()
+                    }
+                }
+            }
+        }
+    }
+
+    func setArtwork(_ img: NSImage, for t: Track) {
+        artwork[t.key] = img
+        if current == t { update() }
     }
 
     func scheduleSearch(_ t: Track) {
@@ -537,15 +953,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log("searching: \(t.name) — \(t.artist)")
         runner.run(t) { [weak self] result in
             guard let self = self, self.current == t else { return }
-            switch result {
-            case .success(let f):
-                Store.save(t, f)
-                Store.appendHistory(t, f)
-                self.state = .loaded(t, f)
-                if Settings.autoOpen != .never { self.autoShow() }
-            case .failure(let e):
-                log("failed: \(e.localizedDescription)")
-                self.state = .failed(t, e.localizedDescription)
+            self.deliver(t, result)
+        }
+    }
+
+    /// Show a fresh result for the current song.
+    func deliver(_ t: Track, _ result: Result<Facts, Error>) {
+        switch result {
+        case .success(let f):
+            Store.save(t, f)
+            Store.appendHistory(t, f)
+            state = .loaded(t, f)
+            if Settings.autoOpen != .never { autoShow() }
+            prefetchNext()
+        case .failure(let e):
+            log("failed: \(e.localizedDescription)")
+            state = .failed(t, e.localizedDescription)
+        }
+    }
+
+    func prefetchNext() {
+        guard Settings.prefetch, !prefetcher.isBusy else { return }
+        DispatchQueue.global().async {
+            guard let next = MusicScript.nextTrack() else { return }
+            DispatchQueue.main.async {
+                guard Settings.prefetch, !self.prefetcher.isBusy, next != self.current,
+                      Store.load(next) == nil else { return }
+                log("prefetching: \(next.name) — \(next.artist)")
+                self.prefetcher.run(next) { [weak self] result in
+                    guard let self = self else { return }
+                    if self.current == next, case .loading(let t) = self.state, t == next, !self.runner.isBusy {
+                        self.deliver(next, result)   // it started playing while we were fetching
+                    } else if case .success(let f) = result {
+                        Store.save(next, f)
+                        self.prefetched.insert(next.key)
+                    }
+                }
             }
         }
     }
@@ -571,51 +1014,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func update() {
         let symbol: String
         switch state {
-        case .idle, .loaded: symbol = "music.note"
-        case .waiting: symbol = "music.note"
+        case .idle, .loaded, .waiting: symbol = "music.note"
         case .loading: symbol = "ellipsis"
         case .failed: symbol = "exclamationmark.triangle"
         }
         let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Song Facts")
         img?.isTemplate = true
         statusItem.button?.image = img
-        vc.render(state)
-        if popover.isShown { popover.contentSize = vc.preferredContentSize }
+        render()
+        if panel.isShown { panel.resize(to: vc.preferredContentSize) }
+    }
+
+    func render() {
+        vc.render(state, artwork: current.flatMap { artwork[$0.key] })
     }
 
     /// Show the popover without stealing focus; close it after a while unless the mouse is over it.
     func autoShow() {
         guard let b = statusItem.button, b.window != nil else { return }
-        if !popover.isShown {
-            vc.render(state)
-            popover.contentSize = vc.preferredContentSize
-            popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
-        }
+        if !panel.isShown { showPanel(b) }
         if Settings.autoCloseSeconds > 0 { scheduleAutoClose(TimeInterval(Settings.autoCloseSeconds)) }
     }
 
     func scheduleAutoClose(_ delay: TimeInterval) {
         autoCloseTimer?.invalidate()
         autoCloseTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            guard let self = self, self.popover.isShown else { return }
+            guard let self = self, self.panel.isShown else { return }
             if let w = self.vc.view.window, NSMouseInRect(NSEvent.mouseLocation, w.frame, false) {
                 self.scheduleAutoClose(5)   // user is reading — wait
             } else {
-                self.popover.performClose(nil)
+                self.panel.dismiss()
             }
         }
     }
 
     @objc func toggle() {
         autoCloseTimer?.invalidate()   // manual interaction: no auto-close
-        if popover.isShown {
-            popover.performClose(nil)
+        if panel.isShown {
+            panel.dismiss()
         } else if let b = statusItem.button {
-            vc.render(state)
-            popover.contentSize = vc.preferredContentSize
-            popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
+            showPanel(b)
         }
+    }
+
+    func showPanel(_ b: NSStatusBarButton) {
+        render()
+        panel.place(size: vc.preferredContentSize, below: b)
+        panel.present()
     }
 }
 
